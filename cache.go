@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/limpo1989/arena"
 	"github.com/limpo1989/gcache/internal/pqueue"
@@ -77,6 +78,7 @@ type baseCache[K comparable, V any] struct {
 	clock            Clock
 	size             int
 	loaderExpireFunc LoaderExpireFunc[K, V]
+	arenaLoaderFunc  ArenaLoaderFunc[K, V]
 	evictedFunc      EvictedFunc[K, V]
 	purgeVisitorFunc PurgeVisitorFunc[K, V]
 	addedFunc        AddedFunc[K, V]
@@ -87,12 +89,14 @@ type baseCache[K comparable, V any] struct {
 	fetch            func(key K, onLoad, withLock, renewal bool) (*V, error)
 	allocator        *arena.Arena
 	expirations      *pqueue.PriorityQueue[K]
+	skipAudit        bool
 	*stats
 }
 
 type (
 	LoaderFunc[K comparable, V any]       func(context.Context, K) (*V, error)
 	LoaderExpireFunc[K comparable, V any] func(context.Context, K) (*V, time.Duration, error)
+	ArenaLoaderFunc[K comparable, V any]  func(context.Context, *arena.Arena, K) (*V, error)
 	EvictedFunc[K comparable, V any]      func(K, *V)
 	PurgeVisitorFunc[K comparable, V any] func(K, *V)
 	AddedFunc[K comparable, V any]        func(K, *V)
@@ -103,6 +107,7 @@ type CacheBuilder[K comparable, V any] struct {
 	tp               string
 	size             int
 	loaderExpireFunc LoaderExpireFunc[K, V]
+	arenaLoaderFunc  ArenaLoaderFunc[K, V]
 	evictedFunc      EvictedFunc[K, V]
 	purgeVisitorFunc PurgeVisitorFunc[K, V]
 	addedFunc        AddedFunc[K, V]
@@ -111,6 +116,7 @@ type CacheBuilder[K comparable, V any] struct {
 	shared           int
 	mu               RWMutex
 	allocator        *arena.Arena
+	skipAudit        bool
 	stats            *stats
 }
 
@@ -144,6 +150,14 @@ func (cb *CacheBuilder[K, V]) LoaderFunc(loaderFunc LoaderFunc[K, V]) *CacheBuil
 // If nil returned instead of time.Duration from loaderExpireFunc than value will never expire.
 func (cb *CacheBuilder[K, V]) LoaderExpireFunc(loaderExpireFunc LoaderExpireFunc[K, V]) *CacheBuilder[K, V] {
 	cb.loaderExpireFunc = loaderExpireFunc
+	return cb
+}
+
+// ArenaLoaderFunc sets a loader function that allocates values directly in arena memory.
+// When set and Arena is enabled, this loader is preferred over LoaderFunc/LoaderExpireFunc.
+// The loader receives the Arena allocator so it can use arena.New, arena.DeepCopy, etc.
+func (cb *CacheBuilder[K, V]) ArenaLoaderFunc(loader ArenaLoaderFunc[K, V]) *CacheBuilder[K, V] {
+	cb.arenaLoaderFunc = loader
 	return cb
 }
 
@@ -211,6 +225,15 @@ func (cb *CacheBuilder[K, V]) Arena(opts ...arena.Option) *CacheBuilder[K, V] {
 	return cb
 }
 
+// SkipAudit disables the AuditPointers safety check in obtain().
+// By default, when a value is already in arena memory (via ArenaLoaderFunc),
+// obtain() calls Arena.AuditPointers to verify no nested heap references exist.
+// Use this to skip the audit check for performance after verifying correctness.
+func (cb *CacheBuilder[K, V]) SkipAudit() *CacheBuilder[K, V] {
+	cb.skipAudit = true
+	return cb
+}
+
 func (cb *CacheBuilder[K, V]) Build() Cache[K, V] {
 	if cb.size <= 0 && cb.tp != TypeSimple {
 		panic("gcache: Cache size <= 0")
@@ -247,12 +270,14 @@ func buildCache[K comparable, V any](c *baseCache[K, V], cb *CacheBuilder[K, V])
 	c.size = cb.size
 	c.mu = cb.mu
 	c.loaderExpireFunc = cb.loaderExpireFunc
+	c.arenaLoaderFunc = cb.arenaLoaderFunc
 	c.expiration = cb.expiration
 	c.autoRenewal = cb.autoRenewal
 	c.addedFunc = cb.addedFunc
 	c.evictedFunc = cb.evictedFunc
 	c.purgeVisitorFunc = cb.purgeVisitorFunc
 	c.allocator = cb.allocator
+	c.skipAudit = cb.skipAudit
 	c.stats = cb.stats
 	if c.expiration > 0 {
 		c.expirations = pqueue.NewPriorityQueue[K](c.size)
@@ -281,13 +306,24 @@ func (c *baseCache[K, V]) load(ctx context.Context, key K, cb func(*V, time.Dura
 			return value, nil
 		}
 
-		value, expire, err := c.loaderExpireFunc(ctx, key)
-		if nil != err {
-			return nil, err
-		}
+		var value *V
+		var expire time.Duration
+		var err error
 
-		if 0 == expire {
+		if c.arenaLoaderFunc != nil && c.allocator != nil {
+			value, err = c.arenaLoaderFunc(ctx, c.allocator, key)
+			if nil != err {
+				return nil, err
+			}
 			expire = c.expiration
+		} else {
+			value, expire, err = c.loaderExpireFunc(ctx, key)
+			if nil != err {
+				return nil, err
+			}
+			if 0 == expire {
+				expire = c.expiration
+			}
 		}
 
 		c.mu.Lock()
@@ -300,6 +336,20 @@ func (c *baseCache[K, V]) load(ctx context.Context, key K, cb func(*V, time.Dura
 
 func (c *baseCache[K, V]) obtain(v *V) *V {
 	if nil == c.allocator {
+		return v
+	}
+	if c.allocator.IsManagedPointer(unsafe.Pointer(v)) {
+		// Safety check: verify all nested pointers within the arena value
+		// point to arena-managed memory, not Go heap.
+		if !c.skipAudit {
+			if violations := c.allocator.AuditPointers(*v); len(violations) > 0 {
+				panic(fmt.Sprintf("gcache: arena-allocated value of type %T holds %d non-arena pointer(s); "+
+					"first violation at path %q: %s. "+
+					"Ensure ArenaLoaderFunc deep-copies all pointer/slice/string fields into arena, "+
+					"or use SkipAudit() to suppress this check",
+					v, len(violations), violations[0].Path, violations[0].Hint))
+			}
+		}
 		return v
 	}
 	return arena.DeepCopy[V](c.allocator, *v)

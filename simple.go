@@ -203,7 +203,7 @@ func (c *SimpleCache[K, V]) getValue(key K, onLoad, withLock, renewal bool) (*V,
 }
 
 func (c *SimpleCache[K, V]) getWithLoader(ctx context.Context, key K) (*V, error) {
-	if c.loaderExpireFunc == nil {
+	if c.loaderExpireFunc == nil && c.arenaLoaderFunc == nil {
 		return nil, ErrKeyNotFound
 	}
 	return c.load(ctx, key, func(val *V, expiration time.Duration) (*V, error) {

@@ -292,6 +292,15 @@ type testPlayer struct {
 	createTime time.Time
 }
 
+// arenaSafePlayer is a struct with no heap pointers — all fields are value types
+// or arena-DeepCopy'd strings. Safe for ArenaLoaderFunc without SkipAudit.
+type arenaSafePlayer struct {
+	id    int
+	name  string
+	level int
+	ts    int64 // unix nano timestamp instead of time.Time (avoids *time.Location heap pointer)
+}
+
 const largeSize = 1000 * 1000 * 10
 
 func TestHeapCache(t *testing.T) {
@@ -316,6 +325,8 @@ func TestHeapCache(t *testing.T) {
 		}
 	}
 
+	runtime.GC()
+
 	start := time.Now()
 	runtime.GC()
 	var memStat runtime.MemStats
@@ -332,11 +343,20 @@ func TestArenaCache(t *testing.T) {
 	_ = time.Local.String()
 
 	cache := New[int, testPlayer](largeSize).
-		LoaderFunc(func(ctx context.Context, idx int) (*testPlayer, error) {
-			return &testPlayer{id: idx, name: "test_player", level: idx, createTime: now.Add(time.Second * time.Duration(idx))}, nil
+		ArenaLoaderFunc(func(ctx context.Context, allocator *arena.Arena, idx int) (*testPlayer, error) {
+			p := arena.New[testPlayer](allocator)
+			p.id = idx
+			p.name = "test_player"
+			p.level = idx
+			p.createTime = now.Add(time.Second * time.Duration(idx))
+			return p, nil
 		}).
 		Arena(arena.WithChunkSize(1024 * 1024)).
 		Simple().
+		// SkipAudit: testPlayer contains time.Time which has *time.Location pointing
+		// to Go heap (a well-known long-lived singleton, safe in practice).
+		// In production, prefer ArenaLoaderFunc that deep-copies all fields into arena.
+		SkipAudit().
 		Build()
 
 	for i := 0; i < largeSize; i++ {
@@ -351,12 +371,87 @@ func TestArenaCache(t *testing.T) {
 		})
 	}
 
+	runtime.GC()
+
 	start := time.Now()
 	runtime.GC()
 	var memStat runtime.MemStats
 	runtime.ReadMemStats(&memStat)
 	t.Logf("Arena Cache GC took time: %v, cache size: %d, living objects: %d", time.Since(start), cache.Len(), memStat.HeapObjects)
 	runtime.KeepAlive(cache)
+}
+
+// TestArenaCacheSafe demonstrates a clean ArenaLoaderFunc that passes the
+// AuditPointers safety check: strings are deep-copied into arena, and time.Time
+// (which holds *time.Location heap pointer) is replaced with int64 timestamp.
+func TestArenaCacheSafe(t *testing.T) {
+
+	var now = time.Now()
+
+	cache := New[int, arenaSafePlayer](largeSize).
+		ArenaLoaderFunc(func(ctx context.Context, allocator *arena.Arena, idx int) (*arenaSafePlayer, error) {
+			p := arena.New[arenaSafePlayer](allocator)
+			p.id = idx
+			// MakeString allocates only the string data, header is inlined — no orphan.
+			p.name = allocator.String("test_player")
+			p.level = idx
+			p.ts = now.Add(time.Second * time.Duration(idx)).UnixNano()
+			return p, nil
+		}).
+		Arena(arena.WithChunkSize(1024 * 1024)).
+		Simple().
+		// No SkipAudit needed — all pointers/slices/strings are in arena.
+		Build()
+
+	for i := 0; i < largeSize; i++ {
+		cache.GetFn(context.Background(), i, func(p *arenaSafePlayer, err error) {
+			if nil != err {
+				t.Fatal(err)
+			}
+
+			if p.id != i {
+				t.Errorf("%d != %d", i, p.id)
+			}
+		})
+	}
+
+	runtime.GC()
+
+	start := time.Now()
+	runtime.GC()
+	var memStat runtime.MemStats
+	runtime.ReadMemStats(&memStat)
+	t.Logf("Arena Safe Cache GC took time: %v, cache size: %d, living objects: %d", time.Since(start), cache.Len(), memStat.HeapObjects)
+	runtime.KeepAlive(cache)
+}
+
+// TestArenaCacheAuditPanic verifies that obtain() catches non-arena pointers
+// in arena-allocated values and reports them as errors.
+func TestArenaCacheAuditPanic(t *testing.T) {
+	var now = time.Now()
+
+	cache := New[int, testPlayer](1).
+		ArenaLoaderFunc(func(ctx context.Context, allocator *arena.Arena, idx int) (*testPlayer, error) {
+			p := arena.New[testPlayer](allocator)
+			p.id = idx
+			p.name = "test_player" // string literal in .rodata — audit violation
+			p.level = idx
+			p.createTime = now // time.Time has *time.Location heap pointer — audit violation
+			return p, nil
+		}).
+		Arena(arena.WithChunkSize(1024 * 1024)).
+		Simple().
+		// No SkipAudit → audit should detect violations and panic (caught by loader)
+		Build()
+
+	// The panic from obtain() is caught by load()'s recover() and converted to an error.
+	cache.GetFn(context.Background(), 0, func(p *testPlayer, err error) {
+		if err == nil {
+			t.Error("expected error from AuditPointers violation, but got nil")
+			return
+		}
+		t.Logf("correctly caught audit violation: %v", err)
+	})
 }
 
 func TestSlowLoaderFunc(t *testing.T) {
