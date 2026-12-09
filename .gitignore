@@ -25,3 +25,8 @@ go.work.sum
 # env file
 .env
 
+# OS & IDE files
+.DS_Store
+.idea/
+
+
