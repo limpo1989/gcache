@@ -1,6 +1,6 @@
 // Package gcache provides a generic, goroutine-safe in-memory cache supporting
-// Simple, LRU, LFU, and ARC eviction policies, TTL expiration with optional jitter
-// and on-demand background cleanup, singleflight loading, and lock-striped sharding.
+// S3-FIFO (default), LRU, LFU, and ARC eviction policies, TTL expiration with optional
+// jitter and on-demand background cleanup, singleflight loading, and lock-striped sharding.
 package gcache
 
 import (
@@ -19,10 +19,10 @@ import (
 
 // Supported cache eviction policy identifiers for CacheBuilder.EvictType.
 const (
-	TypeSimple = "simple"
 	TypeLru    = "lru"
 	TypeLfu    = "lfu"
 	TypeArc    = "arc"
+	TypeS3Fifo = "s3fifo"
 )
 
 // ErrKeyNotFound is returned when a requested key is not present in the cache or has expired.
@@ -154,14 +154,14 @@ type CacheBuilder[K comparable, V any] struct {
 	disableStats     bool
 }
 
-// New returns a new CacheBuilder with the given maximum entry capacity.
-// For Simple caches, size 0 creates an unbounded cache; for LRU, LFU, and ARC, size must be > 0.
-// By default, caches use a shared 10ms coarse-grained clock (started lazily on first TTL read);
-// call ExactClock() to use time.Now() directly without any background goroutine.
+// New returns a new CacheBuilder with the given maximum entry capacity (must be > 0).
+// By default, caches use the S3-FIFO eviction policy and a shared 10ms coarse-grained
+// clock (started lazily on first TTL read); call ExactClock() to use time.Now() directly
+// without any background goroutine.
 func New[K comparable, V any](size int) *CacheBuilder[K, V] {
 	return &CacheBuilder[K, V]{
 		clock: defaultCoarseClock{},
-		tp:    TypeSimple,
+		tp:    TypeS3Fifo,
 		size:  size,
 	}
 }
@@ -198,15 +198,10 @@ func (cb *CacheBuilder[K, V]) LoaderExpireFunc(loaderExpireFunc LoaderExpireFunc
 	return cb
 }
 
-// EvictType selects the eviction policy by name (TypeSimple, TypeLru, TypeLfu, TypeArc).
+// EvictType selects the eviction policy by name (TypeS3Fifo, TypeLru, TypeLfu, TypeArc).
 func (cb *CacheBuilder[K, V]) EvictType(tp string) *CacheBuilder[K, V] {
 	cb.tp = tp
 	return cb
-}
-
-// Simple selects the Simple eviction policy.
-func (cb *CacheBuilder[K, V]) Simple() *CacheBuilder[K, V] {
-	return cb.EvictType(TypeSimple)
 }
 
 // LRU selects the Least Recently Used eviction policy.
@@ -222,6 +217,12 @@ func (cb *CacheBuilder[K, V]) LFU() *CacheBuilder[K, V] {
 // ARC selects the Adaptive Replacement Cache eviction policy.
 func (cb *CacheBuilder[K, V]) ARC() *CacheBuilder[K, V] {
 	return cb.EvictType(TypeArc)
+}
+
+// S3FIFO selects the S3-FIFO (SOSP'23) eviction policy, offering scan resistance
+// and RLock-based concurrent reads.
+func (cb *CacheBuilder[K, V]) S3FIFO() *CacheBuilder[K, V] {
+	return cb.EvictType(TypeS3Fifo)
 }
 
 // EvictedFunc registers a callback invoked synchronously under the cache lock
@@ -312,10 +313,7 @@ func (cb *CacheBuilder[K, V]) Shard(shards int) *CacheBuilder[K, V] {
 
 // Build validates the builder configuration and constructs a new Cache instance.
 func (cb *CacheBuilder[K, V]) Build() Cache[K, V] {
-	if cb.size < 0 {
-		panic("gcache: Cache size < 0")
-	}
-	if cb.size == 0 && cb.tp != TypeSimple {
+	if cb.size <= 0 {
 		panic("gcache: Cache size <= 0")
 	}
 	if cb.nopLocker && cb.cleanupInterval > 0 {
@@ -329,10 +327,7 @@ func (cb *CacheBuilder[K, V]) Build() Cache[K, V] {
 		return cb.build(cb.size)
 	}
 
-	shardSize := 0
-	if cb.size > 0 {
-		shardSize = (cb.size-1)/cb.shards + 1
-	}
+	shardSize := (cb.size-1)/cb.shards + 1
 
 	caches := make([]Cache[K, V], cb.shards)
 	for i := 0; i < cb.shards; i++ {
@@ -343,14 +338,14 @@ func (cb *CacheBuilder[K, V]) Build() Cache[K, V] {
 
 func (cb *CacheBuilder[K, V]) build(size int) Cache[K, V] {
 	switch cb.tp {
-	case TypeSimple:
-		return newSimpleCache[K, V](cb, size)
 	case TypeLru:
 		return newLRUCache[K, V](cb, size)
 	case TypeLfu:
 		return newLFUCache[K, V](cb, size)
 	case TypeArc:
 		return newARC[K, V](cb, size)
+	case TypeS3Fifo:
+		return newS3FIFOCache[K, V](cb, size)
 	default:
 		panic("gcache: Unknown type " + cb.tp)
 	}

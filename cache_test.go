@@ -15,10 +15,10 @@ import (
 func TestLoaderFunc(t *testing.T) {
 	size := 2
 	var testCaches = []*CacheBuilder[int, int64]{
-		New[int, int64](size).Simple(),
 		New[int, int64](size).LRU(),
 		New[int, int64](size).LFU(),
 		New[int, int64](size).ARC(),
+		New[int, int64](size).S3FIFO(),
 	}
 	for _, builder := range testCaches {
 		var testCounter int64
@@ -54,10 +54,10 @@ func TestLoaderFunc(t *testing.T) {
 func TestLoaderExpireFuncWithoutExpire(t *testing.T) {
 	size := 2
 	var testCaches = []*CacheBuilder[int, int64]{
-		New[int, int64](size).Simple(),
 		New[int, int64](size).LRU(),
 		New[int, int64](size).LFU(),
 		New[int, int64](size).ARC(),
+		New[int, int64](size).S3FIFO(),
 	}
 	for _, builder := range testCaches {
 		var testCounter int64
@@ -93,10 +93,10 @@ func TestLoaderExpireFuncWithoutExpire(t *testing.T) {
 func TestLoaderExpireFuncWithExpire(t *testing.T) {
 	size := 2
 	var testCaches = []*CacheBuilder[int, int64]{
-		New[int, int64](size).Simple(),
 		New[int, int64](size).LRU(),
 		New[int, int64](size).LFU(),
 		New[int, int64](size).ARC(),
+		New[int, int64](size).S3FIFO(),
 	}
 	for _, builder := range testCaches {
 		var testCounter int64
@@ -147,10 +147,6 @@ func TestLoaderPurgeVisitorFunc(t *testing.T) {
 		cacheBuilder *CacheBuilder[int, int64]
 	}{
 		{
-			name:         "simple",
-			cacheBuilder: New[int, int64](size).Simple(),
-		},
-		{
 			name:         "lru",
 			cacheBuilder: New[int, int64](size).LRU(),
 		},
@@ -161,6 +157,10 @@ func TestLoaderPurgeVisitorFunc(t *testing.T) {
 		{
 			name:         "arc",
 			cacheBuilder: New[int, int64](size).ARC(),
+		},
+		{
+			name:         "s3fifo",
+			cacheBuilder: New[int, int64](size).S3FIFO(),
 		},
 	}
 
@@ -213,10 +213,10 @@ func TestDeserializeFunc(t *testing.T) {
 	var cases = []struct {
 		tp string
 	}{
-		{TypeSimple},
 		{TypeLru},
 		{TypeLfu},
 		{TypeArc},
+		{TypeS3Fifo},
 	}
 
 	for _, cs := range cases {
@@ -257,10 +257,10 @@ func TestDeserializeFunc(t *testing.T) {
 
 func TestExpiredItems(t *testing.T) {
 	var tps = []string{
-		TypeSimple,
 		TypeLru,
 		TypeLfu,
 		TypeArc,
+		TypeS3Fifo,
 	}
 	for _, tp := range tps {
 		t.Run(tp, func(t *testing.T) {
@@ -271,10 +271,10 @@ func TestExpiredItems(t *testing.T) {
 
 func TestTouchItems(t *testing.T) {
 	var tps = []string{
-		TypeSimple,
 		TypeLru,
 		TypeLfu,
 		TypeArc,
+		TypeS3Fifo,
 	}
 	for _, tp := range tps {
 		t.Run(tp, func(t *testing.T) {
@@ -286,10 +286,10 @@ func TestTouchItems(t *testing.T) {
 func TestSlowLoaderFunc(t *testing.T) {
 	size := 2000
 	var testCaches = []*CacheBuilder[int, int64]{
-		New[int, int64](size).Simple(),
 		New[int, int64](size).LRU(),
 		New[int, int64](size).LFU(),
 		New[int, int64](size).ARC(),
+		New[int, int64](size).S3FIFO(),
 	}
 	for _, builder := range testCaches {
 		var startTime = time.Now()
@@ -318,7 +318,7 @@ func TestSlowLoaderFunc(t *testing.T) {
 }
 
 func TestShardIndependentLocksAndStats(t *testing.T) {
-	tps := []string{TypeSimple, TypeLru, TypeLfu, TypeArc}
+	tps := []string{TypeLru, TypeLfu, TypeArc, TypeS3Fifo}
 	for _, tp := range tps {
 		t.Run(tp, func(t *testing.T) {
 			c := New[int, int](128).EvictType(tp).Shard(8).Build()
@@ -332,13 +332,13 @@ func TestShardIndependentLocksAndStats(t *testing.T) {
 			for i, shard := range sc.caches {
 				var mu any
 				switch s := shard.(type) {
-				case *SimpleCache[int, int]:
-					mu = &s.mu
 				case *LRUCache[int, int]:
 					mu = &s.mu
 				case *LFUCache[int, int]:
 					mu = &s.mu
 				case *ARC[int, int]:
+					mu = &s.mu
+				case *S3FIFOCache[int, int]:
 					mu = &s.mu
 				}
 				if seenMu[mu] {
@@ -382,14 +382,11 @@ func TestShardIndependentLocksAndStats(t *testing.T) {
 	}
 }
 
-func TestShardUnboundedAndBuilderValidation(t *testing.T) {
-	// Unbounded SimpleCache with Shard should remain unbounded.
-	c := New[int, int](0).Simple().Shard(4).Build()
-	for i := 0; i < 100; i++ {
-		_ = c.Set(i, i)
-	}
-	if c.Len() != 100 {
-		t.Fatalf("expected unbounded sharded SimpleCache to keep all 100 items, got %d", c.Len())
+func TestShardAndBuilderValidation(t *testing.T) {
+	// Default eviction policy must be S3-FIFO.
+	def := New[int, int](16).Build()
+	if _, ok := def.(*S3FIFOCache[int, int]); !ok {
+		t.Fatalf("expected default cache to be *S3FIFOCache, got %T", def)
 	}
 
 	// Reusing builder must produce independent caches.
@@ -405,12 +402,13 @@ func TestShardUnboundedAndBuilderValidation(t *testing.T) {
 		t.Fatalf("caches built from same builder should not share stats, got %d", c2.HitCount())
 	}
 
-	// Negative sizes must panic even with Simple+Expiration or Shard.
+	// Non-positive sizes must always panic.
 	panicCases := []struct {
 		name string
 		fn   func()
 	}{
-		{"negative_simple_expire", func() { New[int, int](-1).Simple().Expiration(time.Second).Build() }},
+		{"zero_default", func() { New[int, int](0).Build() }},
+		{"negative_default_expire", func() { New[int, int](-1).Expiration(time.Second).Build() }},
 		{"negative_lru_shard", func() { New[int, int](-1).LRU().Shard(4).Build() }},
 		{"zero_lru_shard", func() { New[int, int](0).LRU().Shard(4).Build() }},
 	}
@@ -426,41 +424,8 @@ func TestShardUnboundedAndBuilderValidation(t *testing.T) {
 	}
 }
 
-func TestSimpleEvictWithExpirationRespectsSize(t *testing.T) {
-	clk := NewFakeClock()
-	c := New[int, int](10).Simple().Clock(clk).Expiration(time.Hour).Build()
-
-	for i := 0; i < 50; i++ {
-		if err := c.Set(i, i); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if c.Len() != 10 {
-		t.Fatalf("SimpleCache exceeded size limit: got len=%d, want 10", c.Len())
-	}
-
-	// Expired items should be evicted before unexpired items.
-	c.Clear()
-	for i := 0; i < 5; i++ {
-		_ = c.SetWithExpire(i, i, time.Second)
-	}
-	for i := 5; i < 10; i++ {
-		_ = c.SetWithExpire(i, i, time.Hour)
-	}
-	clk.Advance(2 * time.Second)
-	_ = c.SetWithExpire(100, 100, time.Hour)
-	for i := 5; i < 10; i++ {
-		if !c.Has(i) {
-			t.Fatalf("expected unexpired key %d to be preserved when expired keys exist", i)
-		}
-	}
-	if !c.Has(100) {
-		t.Fatal("expected newly inserted key 100 to exist")
-	}
-}
-
 func TestSetWithExpireUpgradeFromNoExpiration(t *testing.T) {
-	tps := []string{TypeSimple, TypeLru, TypeLfu, TypeArc}
+	tps := []string{TypeLru, TypeLfu, TypeArc, TypeS3Fifo}
 	for _, tp := range tps {
 		t.Run(tp, func(t *testing.T) {
 			clk := NewFakeClock()
@@ -536,7 +501,7 @@ func TestLFUEvictMultipleAcrossBuckets(t *testing.T) {
 }
 
 func TestKeysFiltersExpiredItems(t *testing.T) {
-	tps := []string{TypeSimple, TypeLru, TypeLfu, TypeArc}
+	tps := []string{TypeLru, TypeLfu, TypeArc, TypeS3Fifo}
 	for _, tp := range tps {
 		t.Run(tp, func(t *testing.T) {
 			clk := NewFakeClock()
@@ -555,9 +520,9 @@ func TestKeysFiltersExpiredItems(t *testing.T) {
 	}
 }
 
-func TestSimpleConcurrentRLockFastPathAndExpiration(t *testing.T) {
+func TestS3FIFOConcurrentRLockFastPathAndExpiration(t *testing.T) {
 	for _, autoRenewal := range []bool{false, true} {
-		c := New[int, int](64).Simple().Expiration(5 * time.Millisecond).AutoRenewal(autoRenewal).Build()
+		c := New[int, int](64).S3FIFO().Expiration(5 * time.Millisecond).AutoRenewal(autoRenewal).Build()
 		var wg sync.WaitGroup
 		for g := 0; g < 8; g++ {
 			wg.Add(1)
@@ -594,7 +559,7 @@ func TestCoarseClockAndDisableStats(t *testing.T) {
 	}
 
 	// Cache with CoarseClock + DisableStats across all 4 types.
-	for _, tp := range []string{TypeSimple, TypeLru, TypeLfu, TypeArc} {
+	for _, tp := range []string{TypeLru, TypeLfu, TypeArc, TypeS3Fifo} {
 		t.Run(tp, func(t *testing.T) {
 			c := New[string, int](16).
 				EvictType(tp).
@@ -729,10 +694,10 @@ func TestGetOrLoad(t *testing.T) {
 		name string
 		make func() Cache[string, int]
 	}{
-		{"simple", func() Cache[string, int] { return New[string, int](16).Simple().Build() }},
 		{"lru", func() Cache[string, int] { return New[string, int](16).LRU().Build() }},
 		{"lfu", func() Cache[string, int] { return New[string, int](16).LFU().Build() }},
 		{"arc", func() Cache[string, int] { return New[string, int](16).ARC().Build() }},
+		{"s3fifo", func() Cache[string, int] { return New[string, int](16).S3FIFO().Build() }},
 		{"sharded_lru", func() Cache[string, int] { return New[string, int](32).LRU().Shard(4).Build() }},
 	}
 
@@ -782,10 +747,10 @@ func TestSetIfAbsentAndGetAndRemove(t *testing.T) {
 		name string
 		make func(Clock) Cache[string, int]
 	}{
-		{"simple", func(clk Clock) Cache[string, int] { return New[string, int](16).Simple().Clock(clk).Build() }},
 		{"lru", func(clk Clock) Cache[string, int] { return New[string, int](16).LRU().Clock(clk).Build() }},
 		{"lfu", func(clk Clock) Cache[string, int] { return New[string, int](16).LFU().Clock(clk).Build() }},
 		{"arc", func(clk Clock) Cache[string, int] { return New[string, int](16).ARC().Clock(clk).Build() }},
+		{"s3fifo", func(clk Clock) Cache[string, int] { return New[string, int](16).S3FIFO().Clock(clk).Build() }},
 		{"sharded_lru", func(clk Clock) Cache[string, int] { return New[string, int](32).LRU().Clock(clk).Shard(4).Build() }},
 	}
 
@@ -871,11 +836,11 @@ func TestAllAndBatchMany(t *testing.T) {
 		name string
 		make func(Clock) Cache[int, int]
 	}{
-		{"simple", func(clk Clock) Cache[int, int] { return New[int, int](64).Simple().Clock(clk).Build() }},
 		{"lru", func(clk Clock) Cache[int, int] { return New[int, int](64).LRU().Clock(clk).Build() }},
 		{"lfu", func(clk Clock) Cache[int, int] { return New[int, int](64).LFU().Clock(clk).Build() }},
 		{"arc", func(clk Clock) Cache[int, int] { return New[int, int](64).ARC().Clock(clk).Build() }},
-		{"sharded_simple", func(clk Clock) Cache[int, int] { return New[int, int](64).Simple().Clock(clk).Shard(4).Build() }},
+		{"s3fifo", func(clk Clock) Cache[int, int] { return New[int, int](64).S3FIFO().Clock(clk).Build() }},
+		{"sharded_s3fifo", func(clk Clock) Cache[int, int] { return New[int, int](64).S3FIFO().Clock(clk).Shard(4).Build() }},
 		{"sharded_lru", func(clk Clock) Cache[int, int] { return New[int, int](64).LRU().Clock(clk).Shard(4).Build() }},
 	}
 
@@ -930,7 +895,7 @@ func TestAllAndBatchMany(t *testing.T) {
 }
 
 func TestAddedFuncAndNopLocker(t *testing.T) {
-	for _, tp := range []string{TypeSimple, TypeLru, TypeLfu, TypeArc} {
+	for _, tp := range []string{TypeLru, TypeLfu, TypeArc, TypeS3Fifo} {
 		t.Run(tp, func(t *testing.T) {
 			var added []int
 			c := New[int, int](8).
@@ -969,7 +934,7 @@ func TestAddedFuncAndNopLocker(t *testing.T) {
 func TestLoaderErrorsPanicsAndTouchLoad(t *testing.T) {
 	errBoom := errors.New("boom")
 
-	for _, tp := range []string{TypeSimple, TypeLru, TypeLfu, TypeArc} {
+	for _, tp := range []string{TypeLru, TypeLfu, TypeArc, TypeS3Fifo} {
 		t.Run(tp, func(t *testing.T) {
 			c := New[string, int](8).
 				EvictType(tp).
@@ -1015,7 +980,7 @@ func TestLoaderErrorsPanicsAndTouchLoad(t *testing.T) {
 }
 
 func TestGetManyAutoRenewalClearExpirationAndEmptyInputs(t *testing.T) {
-	for _, tp := range []string{TypeSimple, TypeLru, TypeLfu, TypeArc} {
+	for _, tp := range []string{TypeLru, TypeLfu, TypeArc, TypeS3Fifo} {
 		t.Run(tp, func(t *testing.T) {
 			clk := NewFakeClock()
 			c := New[string, int](16).
@@ -1079,7 +1044,8 @@ func TestGetManyAutoRenewalClearExpirationAndEmptyInputs(t *testing.T) {
 func TestShardCacheFullSurface(t *testing.T) {
 	clk := NewFakeClock()
 	// Non-power-of-2 shard count (3) exercises modulo sharding path.
-	c := New[int, int](30).LRU().Shard(3).Clock(clk).Expiration(10 * time.Second).Build()
+	// Use capacity 60 (20 per shard) so 15 keys always fit regardless of random hash distribution.
+	c := New[int, int](60).LRU().Shard(3).Clock(clk).Expiration(10 * time.Second).Build()
 
 	// Empty HitRate is 0.0.
 	if rate := c.HitRate(); rate != 0.0 {
@@ -1139,9 +1105,9 @@ func TestBuilderEdgeCasesAndClocks(t *testing.T) {
 	})
 
 	// Negative jitter clamps to 0; tiny 1ns duration with jitter works safely.
-	c := New[int, int](8).Simple().Expiration(time.Nanosecond).ExpirationJitter(-0.5).Build()
+	c := New[int, int](8).S3FIFO().Expiration(time.Nanosecond).ExpirationJitter(-0.5).Build()
 	_ = c.Set(1, 1)
-	c2 := New[int, int](8).Simple().Expiration(time.Nanosecond).ExpirationJitter(0.1).Build()
+	c2 := New[int, int](8).S3FIFO().Expiration(time.Nanosecond).ExpirationJitter(0.1).Build()
 	_ = c2.Set(1, 1)
 
 	// AutoCleanup(0) defaults to 100ms.
@@ -1168,7 +1134,7 @@ func TestBuilderEdgeCasesAndClocks(t *testing.T) {
 
 	// Custom Clock not implementing nanoClock still works via fallback wrapper.
 	baseTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	ccache := New[string, int](8).Simple().Clock(customOnlyNowClock{now: baseTime}).Expiration(time.Minute).Build()
+	ccache := New[string, int](8).S3FIFO().Clock(customOnlyNowClock{now: baseTime}).Expiration(time.Minute).Build()
 	_ = ccache.Set("k", 5)
 	if v, err := ccache.Get(context.Background(), "k"); err != nil || v != 5 {
 		t.Fatalf("expected (5, nil) with custom clock, got (%d, %v)", v, err)
@@ -1198,7 +1164,7 @@ func TestReleaseSafetyGuardsAndEdgeCases(t *testing.T) {
 	}
 
 	// Negative Expiration must not expire live keys on AutoRenewal/Touch (including LFU & ARC).
-	for _, tp := range []string{TypeSimple, TypeLru, TypeLfu, TypeArc} {
+	for _, tp := range []string{TypeLru, TypeLfu, TypeArc, TypeS3Fifo} {
 		t.Run("negative_exp_"+tp, func(t *testing.T) {
 			c := New[string, int](8).EvictType(tp).Expiration(-time.Second).AutoRenewal(true).Build()
 			_ = c.Set("k", 1)
@@ -1222,7 +1188,7 @@ func TestReleaseSafetyGuardsAndEdgeCases(t *testing.T) {
 	}
 
 	// Size 1 caches work cleanly across all 4 eviction policies.
-	for _, tp := range []string{TypeSimple, TypeLru, TypeLfu, TypeArc} {
+	for _, tp := range []string{TypeLru, TypeLfu, TypeArc, TypeS3Fifo} {
 		t.Run("size_1_"+tp, func(t *testing.T) {
 			c := New[int, int](1).EvictType(tp).Build()
 			ctx := context.Background()
@@ -1239,7 +1205,7 @@ func TestReleaseSafetyGuardsAndEdgeCases(t *testing.T) {
 	}
 
 	// Panic inside EvictedFunc during getValue must release lock (no permanent deadlock).
-	for _, tp := range []string{TypeSimple, TypeLru, TypeLfu, TypeArc} {
+	for _, tp := range []string{TypeLru, TypeLfu, TypeArc, TypeS3Fifo} {
 		t.Run("evicted_panic_unlocks_"+tp, func(t *testing.T) {
 			clk := NewFakeClock()
 			shouldPanic := true
@@ -1280,7 +1246,7 @@ func TestReleaseSafetyGuardsAndEdgeCases(t *testing.T) {
 
 	// Value pointers are released to GC on Remove/Clear.
 	type payload struct{ data [1024]byte }
-	for _, tp := range []string{TypeSimple, TypeLru, TypeLfu, TypeArc} {
+	for _, tp := range []string{TypeLru, TypeLfu, TypeArc, TypeS3Fifo} {
 		t.Run("gc_value_release_"+tp, func(t *testing.T) {
 			c := New[int, *payload](4).EvictType(tp).Build()
 			var wp weak.Pointer[payload]

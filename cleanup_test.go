@@ -31,13 +31,6 @@ func TestAutoCleanupIdleMultiBatchAndEarlierReschedule(t *testing.T) {
 		make func(evicted *atomic.Int32) Cache[int, int]
 	}{
 		{
-			"simple",
-			func(ev *atomic.Int32) Cache[int, int] {
-				return New[int, int](256).Simple().ExactClock().AutoCleanup(5 * time.Millisecond).
-					EvictedFunc(func(k, v int) { ev.Add(1) }).Build()
-			},
-		},
-		{
 			"lru",
 			func(ev *atomic.Int32) Cache[int, int] {
 				return New[int, int](256).LRU().ExactClock().AutoCleanup(5 * time.Millisecond).
@@ -55,6 +48,13 @@ func TestAutoCleanupIdleMultiBatchAndEarlierReschedule(t *testing.T) {
 			"arc",
 			func(ev *atomic.Int32) Cache[int, int] {
 				return New[int, int](256).ARC().ExactClock().AutoCleanup(5 * time.Millisecond).
+					EvictedFunc(func(k, v int) { ev.Add(1) }).Build()
+			},
+		},
+		{
+			"s3fifo",
+			func(ev *atomic.Int32) Cache[int, int] {
+				return New[int, int](256).S3FIFO().ExactClock().AutoCleanup(5 * time.Millisecond).
 					EvictedFunc(func(k, v int) { ev.Add(1) }).Build()
 			},
 		},
@@ -150,7 +150,7 @@ func TestAutoCleanupGCNoLeak(t *testing.T) {
 func TestAutoCleanupConcurrentStress(t *testing.T) {
 	caches := []Cache[int, int]{
 		New[int, int](128).LRU().ExactClock().AutoCleanup(2 * time.Millisecond).Build(),
-		New[int, int](256).Simple().Shard(4).ExactClock().AutoCleanup(2 * time.Millisecond).Build(),
+		New[int, int](256).S3FIFO().Shard(4).ExactClock().AutoCleanup(2 * time.Millisecond).Build(),
 	}
 
 	for _, c := range caches {
