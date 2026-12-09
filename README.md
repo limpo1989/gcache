@@ -2,11 +2,11 @@
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/limpo1989/gcache.svg)](https://pkg.go.dev/github.com/limpo1989/gcache)
 
-Generic in-memory cache library for Go 1.24+. Supports Simple, LRU, LFU, and ARC eviction policies.
+Generic in-memory cache library for Go 1.24+. Supports S3-FIFO (default), LRU, LFU, and ARC eviction policies.
 
 ## Features
 
-* Supports expirable Simple, LRU, LFU, and ARC caches.
+* Supports expirable S3-FIFO (SOSP'23, default), LRU, LFU, and ARC caches.
 * Auto-renewal cache items, TTL expiration jitter, and optional on-demand `AutoCleanup` (zero per-cache resident goroutines).
 * Goroutine safe with lock-striped sharding (`Shard`).
 * Fast shared 10ms coarse-grained clock by default (started lazily on first TTL read), with optional `ExactClock()`.
@@ -40,7 +40,6 @@ import (
 
 func main() {
 	gc := gcache.New[string, string](1000).
-		LRU().
 		Expiration(5 * time.Minute).
 		ExpirationJitter(0.1).
 		AutoCleanup(time.Second).
