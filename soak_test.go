@@ -163,11 +163,11 @@ func TestSoakChaos(t *testing.T) {
 							_ = c.GetMany([]int{key, (key + 1) % 2048, key, (key + 7) % 2048})
 						case 84, 85, 86: // 3% SetMany
 							c.SetMany(map[int][]byte{
-								key:                 val,
-								(key + 5) % 2048:    val,
-								(key + 11) % 2048:   val,
-								(key + 23) % 2048:   val,
-								(key + 41) % 2048:   val,
+								key:               val,
+								(key + 5) % 2048:  val,
+								(key + 11) % 2048: val,
+								(key + 23) % 2048: val,
+								(key + 41) % 2048: val,
 							})
 						case 87, 88, 89: // 3% Touch
 							_ = c.Touch(context.Background(), key)
