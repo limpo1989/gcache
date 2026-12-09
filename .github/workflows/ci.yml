@@ -1,0 +1,155 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - master
+      - main
+  workflow_dispatch:
+    inputs:
+      soak_duration:
+        description: "Extended chaos soak duration (e.g. 15s, 1m)"
+        required: false
+        default: "15s"
+      fuzz_time:
+        description: "Fuzz duration per target (e.g. 15s, 1m)"
+        required: false
+        default: "15s"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' }}
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }}, Go ${{ matrix.go }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+        go:
+          - "1.24.x"
+          - "1.25.x"
+          - "1.26.x"
+          - "1.27.x"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: true
+
+      - name: Verify Go environment
+        run: |
+          go version
+          go mod verify
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Run unit tests with race detector
+        if: ${{ !(matrix.os == 'ubuntu-latest' && matrix.go == '1.27.x') }}
+        run: go test -race -count=1 ./...
+
+      - name: Run unit tests with race detector and coverage
+        if: ${{ matrix.os == 'ubuntu-latest' && matrix.go == '1.27.x' }}
+        run: |
+          go test -race -count=1 -covermode=atomic -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out | tail -n 1
+
+  checks:
+    name: Format & Cross-Platform Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache: true
+
+      - name: Check gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files not formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Check go.mod / go.sum tidiness
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+
+      - name: Cross-compile tests (64-bit & 32-bit targets)
+        run: |
+          targets=(
+            "linux/amd64"
+            "linux/arm64"
+            "linux/386"
+            "darwin/amd64"
+            "darwin/arm64"
+            "windows/amd64"
+            "windows/arm64"
+            "windows/386"
+          )
+          pkgs=$(go list ./...)
+          for target in "${targets[@]}"; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            echo "Building tests for ${os}/${arch}..."
+            for pkg in $pkgs; do
+              GOOS="$os" GOARCH="$arch" go test -c -o /dev/null "$pkg"
+            done
+          done
+
+  fuzz-and-soak:
+    name: Fuzz & Chaos Soak
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache: true
+
+      - name: Fuzz 4-ary priority queue
+        env:
+          FUZZ_TIME: ${{ inputs.fuzz_time || '10s' }}
+        run: go test -run=^$ -fuzz=FuzzPriorityQueue -fuzztime="$FUZZ_TIME" ./internal/pqueue
+
+      - name: Fuzz cache state machine
+        env:
+          FUZZ_TIME: ${{ inputs.fuzz_time || '15s' }}
+        run: go test -run=^$ -fuzz=FuzzCacheStateMachine -fuzztime="$FUZZ_TIME" .
+
+      - name: Run extended chaos soak test with race detector
+        env:
+          GCACHE_SOAK_DURATION: ${{ inputs.soak_duration || '15s' }}
+        run: go test -race -v -run=TestSoakChaos .

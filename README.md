@@ -1,5 +1,6 @@
 # GCache
 
+[![CI](https://github.com/limpo1989/gcache/actions/workflows/ci.yml/badge.svg)](https://github.com/limpo1989/gcache/actions/workflows/ci.yml)
 [![Go Reference](https://pkg.go.dev/badge/github.com/limpo1989/gcache.svg)](https://pkg.go.dev/github.com/limpo1989/gcache)
 
 Generic in-memory cache library for Go 1.24+. Supports S3-FIFO (default), LRU, LFU, and ARC eviction policies.
