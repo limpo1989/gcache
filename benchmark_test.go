@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-var benchTypes = []string{TypeSimple, TypeLru, TypeLfu, TypeArc}
+var benchTypes = []string{TypeS3Fifo, TypeLru, TypeLfu, TypeArc}
 
 func BenchmarkGetHit(b *testing.B) {
 	const size = 10000
