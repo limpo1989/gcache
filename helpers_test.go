@@ -9,8 +9,7 @@ import (
 	"time"
 )
 
-func loader[K comparable, V any](ctx context.Context, key K) (*V, error) {
-
+func loader[K comparable, V any](ctx context.Context, key K) (V, error) {
 	var zero V
 	var value = reflect.New(reflect.TypeOf(zero))
 	switch value.Elem().Kind() {
@@ -19,7 +18,7 @@ func loader[K comparable, V any](ctx context.Context, key K) (*V, error) {
 	default:
 	}
 
-	return value.Interface().(*V), nil
+	return value.Elem().Interface().(V), nil
 }
 
 func testSetCache(t *testing.T, gc Cache[string, string], numbers int) {
@@ -42,8 +41,8 @@ func testGetCache(t *testing.T, gc Cache[string, string], numbers int) {
 			t.Errorf("Unexpected error: %v", err)
 		}
 		expectedV, _ := loader[string, string](context.Background(), key)
-		if *v != *expectedV {
-			t.Errorf("Expected value is %v, not %v", expectedV, *v)
+		if v != expectedV {
+			t.Errorf("Expected value is %v, not %v", expectedV, v)
 		}
 	}
 }
@@ -54,8 +53,8 @@ func testGetIFPresent(t *testing.T, evT string) {
 		New[any, string](8).
 			EvictType(evT).
 			LoaderFunc(
-				func(ctx context.Context, key any) (*string, error) {
-					return &value, nil
+				func(ctx context.Context, key any) (string, error) {
+					return value, nil
 				}).
 			Build()
 
@@ -67,8 +66,7 @@ func testGetIFPresent(t *testing.T, evT string) {
 
 func setItemsByRange(t *testing.T, c Cache[int, int], start, end int) {
 	for i := start; i < end; i++ {
-		val := i
-		if err := c.Set(i, &val); err != nil {
+		if err := c.Set(i, i); err != nil {
 			t.Error(err)
 		}
 	}
@@ -117,6 +115,7 @@ func testExpiredItems(t *testing.T, evT string) {
 	size := 8
 	cache :=
 		New[int, int](size).
+			ExactClock().
 			Expiration(time.Millisecond).
 			EvictType(evT).
 			Build()
@@ -130,14 +129,14 @@ func testExpiredItems(t *testing.T, evT string) {
 		t.Fatalf("GetALL should returns no items, but got length %v", l)
 	}
 
-	value := 1
-	cache.Set(1, &value)
+	cache.Set(1, 1)
 }
 
 func testTouchItems(t *testing.T, evT string) {
 	size := 8
 	cache :=
 		New[int, int](size).
+			ExactClock().
 			Expiration(time.Millisecond * 2).
 			EvictType(evT).
 			Build()
@@ -152,13 +151,12 @@ func testTouchItems(t *testing.T, evT string) {
 		t.Fatalf("GetALL should returns %d items, but got length %v", size, l)
 	}
 
-	value := 1
-	cache.Set(1, &value)
+	cache.Set(1, 1)
 }
 
-func getSimpleEvictedFunc[K comparable, V any](t *testing.T) func(K, *V) {
-	return func(key K, value *V) {
-		t.Logf("Key=%v Value=%v will be evicted.\n", key, *value)
+func getSimpleEvictedFunc[K comparable, V any](t *testing.T) func(K, V) {
+	return func(key K, value V) {
+		t.Logf("Key=%v Value=%v will be evicted.\n", key, value)
 	}
 }
 
@@ -180,6 +178,7 @@ func buildTestLoadingCache[K comparable, V any](t *testing.T, tp string, size in
 func buildTestLoadingCacheWithExpiration[K comparable, V any](t *testing.T, tp string, size int, ep time.Duration) Cache[K, V] {
 	return New[K, V](size).
 		EvictType(tp).
+		ExactClock().
 		Expiration(ep).
 		LoaderFunc(loader[K, V]).
 		EvictedFunc(getSimpleEvictedFunc[K, V](t)).

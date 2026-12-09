@@ -1,69 +1,122 @@
 package gcache
 
 import (
-	"container/list"
 	"context"
 	"errors"
+	"iter"
+	"runtime"
 	"time"
 
 	"github.com/limpo1989/gcache/internal/pqueue"
 )
 
-// Discards the least recently used items first.
+// LRUCache discards the least recently used items first.
 type LRUCache[K comparable, V any] struct {
 	baseCache[K, V]
-	items     map[K]*list.Element
-	evictList *list.List
+	mu    paddedMutex
+	items map[K]*lruItem[K, V]
+	head  *lruItem[K, V] // most recently used
+	tail  *lruItem[K, V] // least recently used
 }
 
-func newLRUCache[K comparable, V any](cb *CacheBuilder[K, V]) *LRUCache[K, V] {
+func newLRUCache[K comparable, V any](cb *CacheBuilder[K, V], size int) *LRUCache[K, V] {
 	c := &LRUCache[K, V]{}
-	buildCache(&c.baseCache, cb)
+	buildCache(&c.baseCache, cb, size)
 	c.fetch = c.getValue
+	if c.cleaner != nil {
+		c.cleanupCallback = attachAutoCleanup(c.cleaner, c)
+	}
 
 	c.init()
 	return c
 }
 
-func (c *LRUCache[K, V]) init() {
-	c.evictList = list.New()
-	c.items = make(map[K]*list.Element, c.size+1)
+func (c *LRUCache[K, V]) lock() {
+	if !c.nopLocker {
+		c.mu.Lock()
+	}
 }
 
-func (c *LRUCache[K, V]) setWithExpire(key K, value *V, expiration time.Duration) error {
+func (c *LRUCache[K, V]) unlock() {
+	if !c.nopLocker {
+		c.mu.Unlock()
+	}
+}
+
+func (c *LRUCache[K, V]) init() {
+	c.head = nil
+	c.tail = nil
+	c.items = make(map[K]*lruItem[K, V], c.size)
+}
+
+func (c *LRUCache[K, V]) pushFront(item *lruItem[K, V]) {
+	item.prev = nil
+	item.next = c.head
+	if c.head != nil {
+		c.head.prev = item
+	} else {
+		c.tail = item
+	}
+	c.head = item
+}
+
+func (c *LRUCache[K, V]) moveToFront(item *lruItem[K, V]) {
+	if c.head == item {
+		return
+	}
+	item.prev.next = item.next
+	if item.next != nil {
+		item.next.prev = item.prev
+	} else {
+		c.tail = item.prev
+	}
+	item.prev = nil
+	item.next = c.head
+	c.head.prev = item
+	c.head = item
+}
+
+func (c *LRUCache[K, V]) unlink(item *lruItem[K, V]) {
+	if item.prev != nil {
+		item.prev.next = item.next
+	} else {
+		c.head = item.next
+	}
+	if item.next != nil {
+		item.next.prev = item.prev
+	} else {
+		c.tail = item.prev
+	}
+	item.prev = nil
+	item.next = nil
+}
+
+func (c *LRUCache[K, V]) setWithExpire(key K, value V, expiration time.Duration) error {
 	// Check for existing item
-	var item *lruItem[K, V]
-	if it, ok := c.items[key]; ok {
-		c.evictList.MoveToFront(it)
-		item = it.Value.(*lruItem[K, V])
-		if nil != c.allocator {
-			c.allocator.Free(item.value)
-		}
+	if item, ok := c.items[key]; ok {
+		c.moveToFront(item)
 		item.value = value
 		item.expiration = c.calcExpiration(expiration)
-		if nil != item.elem {
-			if item.expiration.IsZero() {
-				c.expirations.Remove(item.elem)
-				item.elem = nil
-			} else {
-				c.expirations.Update(item.elem, item.expiration.UnixNano())
+		c.updateExpiration(key, &item.elem, item.expiration)
+	} else {
+		// Verify size not exceeded and reuse evicted node if possible
+		var item *lruItem[K, V]
+		if len(c.items) >= c.size && c.tail != nil {
+			item = c.tail
+			c.removeItem(item)
+			item.key = key
+			item.value = value
+			item.expiration = c.calcExpiration(expiration)
+		} else {
+			item = &lruItem[K, V]{
+				key:        key,
+				value:      value,
+				expiration: c.calcExpiration(expiration),
 			}
 		}
-	} else {
-		// Verify size not exceeded
-		if c.evictList.Len() >= c.size {
-			c.evict(1)
-		}
-		item = &lruItem[K, V]{
-			key:        key,
-			value:      value,
-			expiration: c.calcExpiration(expiration),
-		}
-		if !item.expiration.IsZero() {
-			item.elem = &pqueue.Elem[K]{Value: key, Priority: item.expiration.UnixNano()}
-			c.expirations.Push(item.elem)
-		}
-		c.items[key] = c.evictList.PushFront(item)
+		c.updateExpiration(key, &item.elem, item.expiration)
+		c.pushFront(item)
+		c.items[key] = item
 	}
 
 	if c.addedFunc != nil {
@@ -74,68 +127,184 @@ func (c *LRUCache[K, V]) setWithExpire(key K, value *V, expiration time.Duration
 }
 
 // Set a new key-value pair
-func (c *LRUCache[K, V]) Set(key K, value *V) error {
+func (c *LRUCache[K, V]) Set(key K, value V) error {
 	return c.SetWithExpire(key, value, c.expiration)
 }
 
 // SetWithExpire a new key-value pair with an expiration time
-func (c *LRUCache[K, V]) SetWithExpire(key K, value *V, expiration time.Duration) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.setWithExpire(key, c.obtain(value), expiration)
+func (c *LRUCache[K, V]) SetWithExpire(key K, value V, expiration time.Duration) error {
+	c.lock()
+	defer c.unlock()
+	return c.setWithExpire(key, value, expiration)
+}
+
+// SetIfAbsent inserts key-value only if key is absent or expired.
+func (c *LRUCache[K, V]) SetIfAbsent(key K, value V) bool {
+	return c.SetIfAbsentWithExpire(key, value, c.expiration)
+}
+
+// SetIfAbsentWithExpire inserts key-value with expiration only if key is absent or expired.
+func (c *LRUCache[K, V]) SetIfAbsentWithExpire(key K, value V, expiration time.Duration) bool {
+	c.lock()
+	defer c.unlock()
+	if item, ok := c.items[key]; ok {
+		if item.expiration == 0 || item.expiration >= c.nowNano() {
+			return false
+		}
+		c.removeItem(item)
+	}
+	_ = c.setWithExpire(key, value, expiration)
+	return true
+}
+
+// SetMany inserts or updates all key-value pairs using the cache's default expiration.
+func (c *LRUCache[K, V]) SetMany(items map[K]V) {
+	if len(items) == 0 {
+		return
+	}
+	c.lock()
+	defer c.unlock()
+	for k, v := range items {
+		_ = c.setWithExpire(k, v, c.expiration)
+	}
 }
 
 // Get a value from cache pool using key if it exists.
 // If it does not exists key and has LoaderFunc,
 // generate a value using `LoaderFunc` method returns value.
-func (c *LRUCache[K, V]) Get(ctx context.Context, key K) (*V, error) {
-	if c.allocator != nil {
-		panic("Arena enabled please use GetFn")
-	}
-	v, err := c.getValue(key, false, true, c.autoRenewal)
-	if nil != err && errors.Is(err, ErrKeyNotFound) {
-		return c.getWithLoader(ctx, key)
+func (c *LRUCache[K, V]) Get(ctx context.Context, key K) (V, error) {
+	v, err := c.getValue(key, false, c.autoRenewal)
+	if err != nil && errors.Is(err, ErrKeyNotFound) {
+		return c.getWithLoader(ctx, key, c.autoRenewal)
 	}
 	return v, err
 }
 
 // GetIfPresent gets a value from cache pool using key if it exists.
 // If it does not exists key, returns ErrKeyNotFound.
-func (c *LRUCache[K, V]) GetIfPresent(ctx context.Context, key K) (*V, error) {
-	if c.allocator != nil {
-		panic("Arena enabled please use GetIfPresentFn")
-	}
-	return c.getValue(key, false, true, c.autoRenewal)
+func (c *LRUCache[K, V]) GetIfPresent(ctx context.Context, key K) (V, error) {
+	return c.getValue(key, false, c.autoRenewal)
 }
 
-// GetFn callbacks the value for the specified key if it is present in the cache.
-// If the key is not present in the cache and the cache has LoaderFunc,
-// invoke the `LoaderFunc` function and inserts the key-value pair in the cache.
-// If the key is not present in the cache and the cache does not have a LoaderFunc,
-// Callback ErrKeyNotFound.
-func (c *LRUCache[K, V]) GetFn(ctx context.Context, key K, fn func(value *V, err error)) {
-	v, err := c.getValue(key, false, true, false)
-	if nil != err && errors.Is(err, ErrKeyNotFound) {
-		v, err = c.getWithLoader(ctx, key)
+// GetOrLoad returns the value for key if present; otherwise invokes loader
+// (deduplicated via singleflight) to load and cache the value.
+func (c *LRUCache[K, V]) GetOrLoad(ctx context.Context, key K, loader LoaderFunc[K, V]) (V, error) {
+	v, err := c.getValue(key, false, c.autoRenewal)
+	if err != nil && errors.Is(err, ErrKeyNotFound) {
+		if loader == nil {
+			var zero V
+			return zero, ErrKeyNotFound
+		}
+		return c.loadWith(ctx, key, c.autoRenewal, func(ctx context.Context, k K) (V, time.Duration, error) {
+			val, err := loader(ctx, k)
+			return val, 0, err
+		})
 	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if nil == err {
-		v, err = c.getValue(key, false, false, c.autoRenewal)
-	}
-
-	fn(v, err)
+	return v, err
 }
 
-// GetIfPresentFn callbacks the value for the specified key if it is present in the cache.
-// Callback ErrKeyNotFound if the key is not present.
-func (c *LRUCache[K, V]) GetIfPresentFn(ctx context.Context, key K, fn func(value *V, err error)) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	v, err := c.getValue(key, false, false, c.autoRenewal)
-	fn(v, err)
+// GetAndRemove atomically retrieves and deletes key if present and unexpired.
+func (c *LRUCache[K, V]) GetAndRemove(key K) (V, error) {
+	v, ok := c.getAndRemoveLocked(key)
+	if ok {
+		if !c.disableStats {
+			c.stats.incrHitCount()
+		}
+		return v, nil
+	}
+	if !c.disableStats {
+		c.stats.incrMissCount()
+	}
+	return v, ErrKeyNotFound
+}
+
+func (c *LRUCache[K, V]) getAndRemoveLocked(key K) (V, bool) {
+	c.lock()
+	defer c.unlock()
+	item, ok := c.items[key]
+	if ok {
+		if item.expiration == 0 || item.expiration >= c.nowNano() {
+			v := item.value
+			c.removeItem(item)
+			return v, true
+		}
+		c.removeItem(item)
+	}
+	var zero V
+	return zero, false
+}
+
+// GetMany returns a map of all present, unexpired entries for the given keys.
+func (c *LRUCache[K, V]) GetMany(keys []K) map[K]V {
+	res := make(map[K]V, len(keys))
+	if len(keys) == 0 {
+		return res
+	}
+	c.getManyInto(keys, res)
+	return res
+}
+
+func (c *LRUCache[K, V]) getManyInto(keys []K, res map[K]V) {
+	hits, misses := c.getManyLocked(keys, res)
+	if !c.disableStats {
+		if hits > 0 {
+			c.stats.addHitCount(hits)
+		}
+		if misses > 0 {
+			c.stats.addMissCount(misses)
+		}
+	}
+}
+
+func (c *LRUCache[K, V]) getManyLocked(keys []K, res map[K]V) (hits, misses uint64) {
+	c.lock()
+	defer c.unlock()
+	var now int64
+	renew := c.autoRenewal && c.expiration > 0
+	for _, key := range keys {
+		it, ok := c.items[key]
+		if !ok {
+			misses++
+			continue
+		}
+		if it.expiration != 0 {
+			if now == 0 {
+				now = c.nowNano()
+			}
+			if it.expiration < now {
+				c.removeItem(it)
+				misses++
+				continue
+			}
+		}
+		c.moveToFront(it)
+		if renew {
+			if now == 0 {
+				now = c.nowNano()
+			}
+			it.expiration = c.addExpiration(now, c.expiration)
+			c.updateExpiration(key, &it.elem, it.expiration)
+		}
+		res[key] = it.value
+		hits++
+	}
+	return
+}
+
+// All returns an iterator over all unexpired key-value pairs in the cache.
+func (c *LRUCache[K, V]) All() iter.Seq2[K, V] {
+	return func(yield func(K, V) bool) {
+		c.lock()
+		defer c.unlock()
+		now := c.nowNano()
+		for k, item := range c.items {
+			if item.expiration == 0 || item.expiration >= now {
+				if !yield(k, item.value) {
+					return
+				}
+			}
+		}
+	}
 }
 
 // Touch updates the expiration time of an existing key.
@@ -144,177 +313,214 @@ func (c *LRUCache[K, V]) GetIfPresentFn(ctx context.Context, key K, fn func(valu
 // If the key is not present in the cache and the cache does not have a LoaderFunc,
 // return ErrKeyNotFound.
 func (c *LRUCache[K, V]) Touch(ctx context.Context, key K) error {
-	_, err := c.getValue(key, false, true, true)
-	if nil != err && errors.Is(err, ErrKeyNotFound) {
-		_, err = c.getWithLoader(ctx, key)
+	_, err := c.getValue(key, false, true)
+	if err != nil && errors.Is(err, ErrKeyNotFound) {
+		_, err = c.getWithLoader(ctx, key, true)
 	}
 	return err
 }
 
 // Compact clear expired items
 func (c *LRUCache[K, V]) Compact() (n int) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var now = c.clock.Now().UnixNano()
+	c.lock()
+	defer c.unlock()
+	now := c.nowNano()
 	for !c.expirations.IsEmpty() {
 		item := c.expirations.Peek()
-		if now < item.Priority {
+		if now <= item.Priority {
 			break
 		}
-		c.remove(item.Value)
-		n++
+		if c.remove(item.Value) {
+			n++
+		} else {
+			c.expirations.Pop()
+		}
 	}
 	return
 }
 
-func (c *LRUCache[K, V]) getValue(key K, onLoad, withLock, renewal bool) (*V, error) {
-	if withLock {
-		c.mu.Lock()
+func (c *LRUCache[K, V]) runAutoCleanup(gen uint64) {
+	if !c.cleaner.beginRun(gen) {
+		return
 	}
-	item, ok := c.items[key]
+	for c.compactBatch(cleanupBatchSize) {
+		runtime.Gosched()
+	}
+}
+
+func (c *LRUCache[K, V]) compactBatch(limit int) bool {
+	c.lock()
+	defer c.unlock()
+	now := c.nowNano()
+	removed := 0
+	for removed < limit && !c.expirations.IsEmpty() {
+		item := c.expirations.Peek()
+		if now <= item.Priority {
+			break
+		}
+		if c.remove(item.Value) {
+			removed++
+		} else {
+			c.expirations.Pop()
+		}
+	}
+	if !c.expirations.IsEmpty() && now > c.expirations.Peek().Priority {
+		return true
+	}
+	var nextExp int64
+	if !c.expirations.IsEmpty() {
+		nextExp = c.expirations.Peek().Priority
+	}
+	c.cleaner.finishRun(nextExp, now, c.cleanupInterval, c.cleanupCallback)
+	return false
+}
+
+func (c *LRUCache[K, V]) getValue(key K, onLoad, renewal bool) (V, error) {
+	v, ok := c.getValueLocked(key, renewal)
 	if ok {
-		it := item.Value.(*lruItem[K, V])
-		if !it.IsExpired(time.Time{}, c.clock) {
-			c.evictList.MoveToFront(item)
+		if !onLoad && !c.disableStats {
+			c.stats.incrHitCount()
+		}
+		return v, nil
+	}
+	if !onLoad && !c.disableStats {
+		c.stats.incrMissCount()
+	}
+	return v, ErrKeyNotFound
+}
+
+func (c *LRUCache[K, V]) getValueLocked(key K, renewal bool) (V, bool) {
+	c.lock()
+	defer c.unlock()
+	it, ok := c.items[key]
+	if ok {
+		var now int64
+		expired := false
+		if it.expiration != 0 {
+			now = c.nowNano()
+			expired = it.expiration < now
+		}
+		if !expired {
+			c.moveToFront(it)
 			v := it.value
 			if renewal && c.expiration > 0 {
-				it.expiration = c.calcExpiration(c.expiration)
-				if it.elem != nil {
-					c.expirations.Update(it.elem, it.expiration.UnixNano())
-				} else {
-					it.elem = &pqueue.Elem[K]{Value: key, Priority: it.expiration.UnixNano()}
-					c.expirations.Push(it.elem)
+				if now == 0 {
+					now = c.nowNano()
 				}
+				it.expiration = c.addExpiration(now, c.expiration)
+				c.updateExpiration(key, &it.elem, it.expiration)
 			}
-			if withLock {
-				c.mu.Unlock()
-			}
-			if !onLoad {
-				c.stats.IncrHitCount()
-			}
-			return v, nil
+			return v, true
 		}
-		c.removeElement(item)
+		c.removeItem(it)
 	}
-	if withLock {
-		c.mu.Unlock()
-	}
-	if !onLoad {
-		c.stats.IncrMissCount()
-	}
-	return nil, ErrKeyNotFound
+	var zero V
+	return zero, false
 }
 
-func (c *LRUCache[K, V]) getWithLoader(ctx context.Context, key K) (*V, error) {
-	if c.loaderExpireFunc == nil && c.arenaLoaderFunc == nil {
-		return nil, ErrKeyNotFound
+func (c *LRUCache[K, V]) getWithLoader(ctx context.Context, key K, renewal bool) (V, error) {
+	if c.loaderExpireFunc == nil {
+		var zero V
+		return zero, ErrKeyNotFound
 	}
-	return c.load(ctx, key, func(val *V, expiration time.Duration) (*V, error) {
-		value := c.obtain(val)
-		e := c.setWithExpire(key, value, expiration)
-		return value, e
+	return c.loadWith(ctx, key, renewal, c.loaderExpireFunc)
+}
+
+func (c *LRUCache[K, V]) loadWith(ctx context.Context, key K, renewal bool, loader LoaderExpireFunc[K, V]) (V, error) {
+	return c.load(ctx, key, renewal, loader, func(val V, expiration time.Duration) (V, error) {
+		c.lock()
+		defer c.unlock()
+		e := c.setWithExpire(key, val, expiration)
+		return val, e
 	})
-}
-
-// evict removes the oldest item from the cache.
-func (c *LRUCache[K, V]) evict(count int) {
-	for i := 0; i < count; i++ {
-		ent := c.evictList.Back()
-		if ent == nil {
-			return
-		} else {
-			c.removeElement(ent)
-		}
-	}
 }
 
 // Has checks if key exists in cache
 func (c *LRUCache[K, V]) Has(key K) bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.has(key, time.Time{})
-}
-
-func (c *LRUCache[K, V]) has(key K, now time.Time) bool {
+	c.lock()
+	defer c.unlock()
 	item, ok := c.items[key]
 	if !ok {
 		return false
 	}
-	entry := item.Value.(*lruItem[K, V])
-	return !entry.IsExpired(now, c.clock)
+	return item.expiration == 0 || item.expiration >= c.nowNano()
 }
 
 // Remove removes the provided key from the cache.
 func (c *LRUCache[K, V]) Remove(key K) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.lock()
+	defer c.unlock()
 
 	return c.remove(key)
 }
 
 func (c *LRUCache[K, V]) remove(key K) bool {
-	if ent, ok := c.items[key]; ok {
-		c.removeElement(ent)
+	if item, ok := c.items[key]; ok {
+		c.removeItem(item)
 		return true
 	}
 	return false
 }
 
-func (c *LRUCache[K, V]) removeElement(e *list.Element) {
-	item := e.Value.(*lruItem[K, V])
-	c.evictList.Remove(e)
+func (c *LRUCache[K, V]) removeItem(item *lruItem[K, V]) {
+	c.unlink(item)
 	delete(c.items, item.key)
-	if item.elem != nil {
-		c.expirations.Remove(item.elem)
+	if item.elem.InQueue() {
+		c.expirations.Remove(&item.elem)
 	}
 	if c.evictedFunc != nil {
 		c.evictedFunc(item.key, item.value)
 	}
-	if nil != c.allocator {
-		c.allocator.Free(item.value)
-	}
-	item.value = nil
-	item.elem = nil
+	var zero V
+	var zeroKey K
+	item.key = zeroKey
+	item.value = zero
+	item.elem.Value = zeroKey
+	item.elem.Priority = 0
 }
 
 // Keys returns a slice of the keys in the cache.
 func (c *LRUCache[K, V]) Keys() []K {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.lock()
+	defer c.unlock()
+	now := c.nowNano()
 	keys := make([]K, 0, len(c.items))
-	for k := range c.items {
-		keys = append(keys, k)
+	for k, item := range c.items {
+		if item.expiration == 0 || item.expiration >= now {
+			keys = append(keys, k)
+		}
 	}
 	return keys
 }
 
 // Len returns the number of items in the cache.
 func (c *LRUCache[K, V]) Len() int {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.lock()
+	defer c.unlock()
 	return len(c.items)
 }
 
 // Clear removes all key-value pairs from the cache
 func (c *LRUCache[K, V]) Clear() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.lock()
+	defer c.unlock()
 
-	for key, item := range c.items {
-		it := item.Value.(*lruItem[K, V])
-		v := it.value
-		if it.elem != nil {
-			c.expirations.Remove(it.elem)
-		}
+	var zero V
+	var zeroKey K
+	for key, it := range c.items {
 		if c.purgeVisitorFunc != nil {
-			c.purgeVisitorFunc(key, v)
+			c.purgeVisitorFunc(key, it.value)
 		}
 
-		if nil != c.allocator {
-			c.allocator.Free(v)
-		}
-		it.value = nil
-		it.elem = nil
+		it.key = zeroKey
+		it.value = zero
+		it.elem.Value = zeroKey
+		it.prev = nil
+		it.next = nil
+	}
+	c.expirations.Reset()
+	if c.cleaner != nil {
+		c.cleaner.cancel()
 	}
 
 	c.init()
@@ -322,18 +528,9 @@ func (c *LRUCache[K, V]) Clear() {
 
 type lruItem[K comparable, V any] struct {
 	key        K
-	value      *V
-	expiration time.Time
-	elem       *pqueue.Elem[K]
-}
-
-// IsExpired returns boolean value whether this item is expired or not.
-func (it *lruItem[K, V]) IsExpired(now time.Time, clock Clock) bool {
-	if it.expiration.IsZero() {
-		return false
-	}
-	if now.IsZero() {
-		now = clock.Now()
-	}
-	return it.expiration.Before(now)
+	value      V
+	expiration int64
+	elem       pqueue.Elem[K]
+	prev       *lruItem[K, V]
+	next       *lruItem[K, V]
 }

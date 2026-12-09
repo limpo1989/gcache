@@ -4,96 +4,169 @@ import (
 	"container/list"
 	"context"
 	"errors"
+	"iter"
+	"math"
+	"runtime"
 	"time"
 
 	"github.com/limpo1989/gcache/internal/pqueue"
 )
 
-// Discards the least frequently used items first.
+// LFUCache discards the least frequently used items first.
 type LFUCache[K comparable, V any] struct {
 	baseCache[K, V]
+	mu       paddedMutex
 	items    map[K]*lfuItem[K, V]
-	freqList *list.List // list for freqEntry
+	freqList *list.List // list for *freqEntry[K, V]
 }
 
 type lfuItem[K comparable, V any] struct {
 	key         K
-	value       *V
+	value       V
 	freqElement *list.Element
-	expiration  time.Time
-	elem        *pqueue.Elem[K]
+	expiration  int64
+	elem        pqueue.Elem[K]
+	prev        *lfuItem[K, V]
+	next        *lfuItem[K, V]
 }
 
 type freqEntry[K comparable, V any] struct {
 	freq  uint
-	items map[*lfuItem[K, V]]struct{}
+	head  *lfuItem[K, V]
+	tail  *lfuItem[K, V]
+	count int
 }
 
-func newLFUCache[K comparable, V any](cb *CacheBuilder[K, V]) *LFUCache[K, V] {
+func (fe *freqEntry[K, V]) pushFront(item *lfuItem[K, V]) {
+	item.prev = nil
+	item.next = fe.head
+	if fe.head != nil {
+		fe.head.prev = item
+	} else {
+		fe.tail = item
+	}
+	fe.head = item
+	fe.count++
+}
+
+func (fe *freqEntry[K, V]) remove(item *lfuItem[K, V]) {
+	if item.prev != nil {
+		item.prev.next = item.next
+	} else {
+		fe.head = item.next
+	}
+	if item.next != nil {
+		item.next.prev = item.prev
+	} else {
+		fe.tail = item.prev
+	}
+	item.prev = nil
+	item.next = nil
+	fe.count--
+}
+
+func newLFUCache[K comparable, V any](cb *CacheBuilder[K, V], size int) *LFUCache[K, V] {
 	c := &LFUCache[K, V]{}
-	buildCache(&c.baseCache, cb)
+	buildCache(&c.baseCache, cb, size)
 	c.fetch = c.getValue
+	if c.cleaner != nil {
+		c.cleanupCallback = attachAutoCleanup(c.cleaner, c)
+	}
 
 	c.init()
 	return c
 }
 
+func (c *LFUCache[K, V]) lock() {
+	if !c.nopLocker {
+		c.mu.Lock()
+	}
+}
+
+func (c *LFUCache[K, V]) unlock() {
+	if !c.nopLocker {
+		c.mu.Unlock()
+	}
+}
+
 func (c *LFUCache[K, V]) init() {
 	c.freqList = list.New()
 	c.items = make(map[K]*lfuItem[K, V], c.size)
-	c.freqList.PushFront(&freqEntry[K, V]{
-		freq:  0,
-		items: make(map[*lfuItem[K, V]]struct{}),
-	})
+	c.freqList.PushFront(&freqEntry[K, V]{freq: 0})
 }
 
 // Set a new key-value pair
-func (c *LFUCache[K, V]) Set(key K, value *V) error {
+func (c *LFUCache[K, V]) Set(key K, value V) error {
 	return c.SetWithExpire(key, value, c.expiration)
 }
 
 // SetWithExpire a new key-value pair with an expiration time
-func (c *LFUCache[K, V]) SetWithExpire(key K, value *V, expiration time.Duration) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.setWithExpire(key, c.obtain(value), expiration)
+func (c *LFUCache[K, V]) SetWithExpire(key K, value V, expiration time.Duration) error {
+	c.lock()
+	defer c.unlock()
+	return c.setWithExpire(key, value, expiration)
 }
 
-func (c *LFUCache[K, V]) setWithExpire(key K, value *V, expiration time.Duration) error {
+// SetIfAbsent inserts key-value only if key is absent or expired.
+func (c *LFUCache[K, V]) SetIfAbsent(key K, value V) bool {
+	return c.SetIfAbsentWithExpire(key, value, c.expiration)
+}
+
+// SetIfAbsentWithExpire inserts key-value with expiration only if key is absent or expired.
+func (c *LFUCache[K, V]) SetIfAbsentWithExpire(key K, value V, expiration time.Duration) bool {
+	c.lock()
+	defer c.unlock()
+	if item, ok := c.items[key]; ok {
+		if item.expiration == 0 || item.expiration >= c.nowNano() {
+			return false
+		}
+		c.removeItem(item)
+	}
+	_ = c.setWithExpire(key, value, expiration)
+	return true
+}
+
+// SetMany inserts or updates all key-value pairs using the cache's default expiration.
+func (c *LFUCache[K, V]) SetMany(items map[K]V) {
+	if len(items) == 0 {
+		return
+	}
+	c.lock()
+	defer c.unlock()
+	for k, v := range items {
+		_ = c.setWithExpire(k, v, c.expiration)
+	}
+}
+
+func (c *LFUCache[K, V]) setWithExpire(key K, value V, expiration time.Duration) error {
 	// Check for existing item
 	item, ok := c.items[key]
 	if ok {
-		if nil != c.allocator {
-			c.allocator.Free(item.value)
-		}
 		item.value = value
 		item.expiration = c.calcExpiration(expiration)
-		if item.elem != nil {
-			if item.expiration.IsZero() {
-				c.expirations.Remove(item.elem)
-				item.elem = nil
-			} else {
-				c.expirations.Update(item.elem, item.expiration.UnixNano())
+		c.updateExpiration(key, &item.elem, item.expiration)
+	} else {
+		// Verify size not exceeded and reuse evicted item if possible
+		var recycled *lfuItem[K, V]
+		if len(c.items) >= c.size {
+			recycled = c.evictOne()
+		}
+		if recycled != nil {
+			item = recycled
+			item.key = key
+			item.value = value
+			item.expiration = c.calcExpiration(expiration)
+		} else {
+			item = &lfuItem[K, V]{
+				key:        key,
+				value:      value,
+				expiration: c.calcExpiration(expiration),
 			}
 		}
-	} else {
-		// Verify size not exceeded
-		if len(c.items) >= c.size {
-			c.evict(1)
-		}
-		item = &lfuItem[K, V]{
-			key:         key,
-			value:       value,
-			freqElement: nil,
-			expiration:  c.calcExpiration(expiration),
-		}
-		if !item.expiration.IsZero() {
-			item.elem = &pqueue.Elem[K]{Value: key, Priority: item.expiration.UnixNano()}
-			c.expirations.Push(item.elem)
-		}
+		c.updateExpiration(key, &item.elem, item.expiration)
 		el := c.freqList.Front()
 		fe := el.Value.(*freqEntry[K, V])
-		fe.items[item] = struct{}{}
+		fe.pushFront(item)
 
 		item.freqElement = el
 		c.items[key] = item
@@ -109,54 +182,139 @@ func (c *LFUCache[K, V]) setWithExpire(key K, value *V, expiration time.Duration
 // Get a value from cache pool using key if it exists.
 // If it does not exists key and has LoaderFunc,
 // generate a value using `LoaderFunc` method returns value.
-func (c *LFUCache[K, V]) Get(ctx context.Context, key K) (*V, error) {
-	if c.allocator != nil {
-		panic("Arena enabled please use GetFn")
-	}
-	v, err := c.getValue(key, false, true, c.autoRenewal)
-	if nil != err && errors.Is(err, ErrKeyNotFound) {
-		return c.getWithLoader(ctx, key)
+func (c *LFUCache[K, V]) Get(ctx context.Context, key K) (V, error) {
+	v, err := c.getValue(key, false, c.autoRenewal)
+	if err != nil && errors.Is(err, ErrKeyNotFound) {
+		return c.getWithLoader(ctx, key, c.autoRenewal)
 	}
 	return v, err
 }
 
 // GetIfPresent gets a value from cache pool using key if it exists.
 // If it does not exists key, returns ErrKeyNotFound.
-func (c *LFUCache[K, V]) GetIfPresent(ctx context.Context, key K) (*V, error) {
-	if c.allocator != nil {
-		panic("Arena enabled please use GetIfPresentFn")
-	}
-	return c.getValue(key, false, true, c.autoRenewal)
+func (c *LFUCache[K, V]) GetIfPresent(ctx context.Context, key K) (V, error) {
+	return c.getValue(key, false, c.autoRenewal)
 }
 
-// GetFn callbacks the value for the specified key if it is present in the cache.
-// If the key is not present in the cache and the cache has LoaderFunc,
-// invoke the `LoaderFunc` function and inserts the key-value pair in the cache.
-// If the key is not present in the cache and the cache does not have a LoaderFunc,
-// Callback ErrKeyNotFound.
-func (c *LFUCache[K, V]) GetFn(ctx context.Context, key K, fn func(value *V, err error)) {
-	v, err := c.getValue(key, false, true, false)
-	if nil != err && errors.Is(err, ErrKeyNotFound) {
-		v, err = c.getWithLoader(ctx, key)
+// GetOrLoad returns the value for key if present; otherwise invokes loader
+// (deduplicated via singleflight) to load and cache the value.
+func (c *LFUCache[K, V]) GetOrLoad(ctx context.Context, key K, loader LoaderFunc[K, V]) (V, error) {
+	v, err := c.getValue(key, false, c.autoRenewal)
+	if err != nil && errors.Is(err, ErrKeyNotFound) {
+		if loader == nil {
+			var zero V
+			return zero, ErrKeyNotFound
+		}
+		return c.loadWith(ctx, key, c.autoRenewal, func(ctx context.Context, k K) (V, time.Duration, error) {
+			val, err := loader(ctx, k)
+			return val, 0, err
+		})
 	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if nil == err {
-		v, err = c.getValue(key, false, false, c.autoRenewal)
-	}
-
-	fn(v, err)
+	return v, err
 }
 
-// GetIfPresentFn callbacks the value for the specified key if it is present in the cache.
-// Callback ErrKeyNotFound if the key is not present.
-func (c *LFUCache[K, V]) GetIfPresentFn(ctx context.Context, key K, fn func(value *V, err error)) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	v, err := c.getValue(key, false, false, c.autoRenewal)
-	fn(v, err)
+// GetAndRemove atomically retrieves and deletes key if present and unexpired.
+func (c *LFUCache[K, V]) GetAndRemove(key K) (V, error) {
+	v, ok := c.getAndRemoveLocked(key)
+	if ok {
+		if !c.disableStats {
+			c.stats.incrHitCount()
+		}
+		return v, nil
+	}
+	if !c.disableStats {
+		c.stats.incrMissCount()
+	}
+	return v, ErrKeyNotFound
+}
+
+func (c *LFUCache[K, V]) getAndRemoveLocked(key K) (V, bool) {
+	c.lock()
+	defer c.unlock()
+	item, ok := c.items[key]
+	if ok {
+		if item.expiration == 0 || item.expiration >= c.nowNano() {
+			v := item.value
+			c.removeItem(item)
+			return v, true
+		}
+		c.removeItem(item)
+	}
+	var zero V
+	return zero, false
+}
+
+// GetMany returns a map of all present, unexpired entries for the given keys.
+func (c *LFUCache[K, V]) GetMany(keys []K) map[K]V {
+	res := make(map[K]V, len(keys))
+	if len(keys) == 0 {
+		return res
+	}
+	c.getManyInto(keys, res)
+	return res
+}
+
+func (c *LFUCache[K, V]) getManyInto(keys []K, res map[K]V) {
+	hits, misses := c.getManyLocked(keys, res)
+	if !c.disableStats {
+		if hits > 0 {
+			c.stats.addHitCount(hits)
+		}
+		if misses > 0 {
+			c.stats.addMissCount(misses)
+		}
+	}
+}
+
+func (c *LFUCache[K, V]) getManyLocked(keys []K, res map[K]V) (hits, misses uint64) {
+	c.lock()
+	defer c.unlock()
+	var now int64
+	renew := c.autoRenewal && c.expiration > 0
+	for _, key := range keys {
+		item, ok := c.items[key]
+		if !ok {
+			misses++
+			continue
+		}
+		if item.expiration != 0 {
+			if now == 0 {
+				now = c.nowNano()
+			}
+			if item.expiration < now {
+				c.removeItem(item)
+				misses++
+				continue
+			}
+		}
+		c.increment(item)
+		if renew {
+			if now == 0 {
+				now = c.nowNano()
+			}
+			item.expiration = c.addExpiration(now, c.expiration)
+			c.updateExpiration(key, &item.elem, item.expiration)
+		}
+		res[key] = item.value
+		hits++
+	}
+	return
+}
+
+// All returns an iterator over all unexpired key-value pairs in the cache.
+func (c *LFUCache[K, V]) All() iter.Seq2[K, V] {
+	return func(yield func(K, V) bool) {
+		c.lock()
+		defer c.unlock()
+		now := c.nowNano()
+		for k, item := range c.items {
+			if item.expiration == 0 || item.expiration >= now {
+				if !yield(k, item.value) {
+					return
+				}
+			}
+		}
+	}
 }
 
 // Touch updates the expiration time of an existing key.
@@ -165,83 +323,138 @@ func (c *LFUCache[K, V]) GetIfPresentFn(ctx context.Context, key K, fn func(valu
 // If the key is not present in the cache and the cache does not have a LoaderFunc,
 // return ErrKeyNotFound.
 func (c *LFUCache[K, V]) Touch(ctx context.Context, key K) error {
-	_, err := c.getValue(key, false, true, true)
-	if nil != err && errors.Is(err, ErrKeyNotFound) {
-		_, err = c.getWithLoader(ctx, key)
+	_, err := c.getValue(key, false, true)
+	if err != nil && errors.Is(err, ErrKeyNotFound) {
+		_, err = c.getWithLoader(ctx, key, true)
 	}
 	return err
 }
 
 // Compact clear expired items
 func (c *LFUCache[K, V]) Compact() (n int) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	now := c.clock.Now().UnixNano()
+	c.lock()
+	defer c.unlock()
+	now := c.nowNano()
 	for !c.expirations.IsEmpty() {
 		item := c.expirations.Peek()
-		if now < item.Priority {
+		if now <= item.Priority {
 			break
 		}
-		c.remove(item.Value)
-		n++
+		if c.remove(item.Value) {
+			n++
+		} else {
+			c.expirations.Pop()
+		}
 	}
 	return
 }
 
-func (c *LFUCache[K, V]) getValue(key K, onLoad, withLock, renewal bool) (*V, error) {
-	if withLock {
-		c.mu.Lock()
+func (c *LFUCache[K, V]) runAutoCleanup(gen uint64) {
+	if !c.cleaner.beginRun(gen) {
+		return
 	}
+	for c.compactBatch(cleanupBatchSize) {
+		runtime.Gosched()
+	}
+}
+
+func (c *LFUCache[K, V]) compactBatch(limit int) bool {
+	c.lock()
+	defer c.unlock()
+	now := c.nowNano()
+	removed := 0
+	for removed < limit && !c.expirations.IsEmpty() {
+		item := c.expirations.Peek()
+		if now <= item.Priority {
+			break
+		}
+		if c.remove(item.Value) {
+			removed++
+		} else {
+			c.expirations.Pop()
+		}
+	}
+	if !c.expirations.IsEmpty() && now > c.expirations.Peek().Priority {
+		return true
+	}
+	var nextExp int64
+	if !c.expirations.IsEmpty() {
+		nextExp = c.expirations.Peek().Priority
+	}
+	c.cleaner.finishRun(nextExp, now, c.cleanupInterval, c.cleanupCallback)
+	return false
+}
+
+func (c *LFUCache[K, V]) getValue(key K, onLoad, renewal bool) (V, error) {
+	v, ok := c.getValueLocked(key, renewal)
+	if ok {
+		if !onLoad && !c.disableStats {
+			c.stats.incrHitCount()
+		}
+		return v, nil
+	}
+	if !onLoad && !c.disableStats {
+		c.stats.incrMissCount()
+	}
+	return v, ErrKeyNotFound
+}
+
+func (c *LFUCache[K, V]) getValueLocked(key K, renewal bool) (V, bool) {
+	c.lock()
+	defer c.unlock()
 
 	item, ok := c.items[key]
 	if ok {
-		if !item.IsExpired(time.Time{}, c.clock) {
+		var now int64
+		expired := false
+		if item.expiration != 0 {
+			now = c.nowNano()
+			expired = item.expiration < now
+		}
+		if !expired {
 			c.increment(item)
 			v := item.value
-			if renewal && c.expiration != 0 {
-				item.expiration = c.calcExpiration(c.expiration)
-				if item.elem != nil {
-					c.expirations.Update(item.elem, item.expiration.UnixNano())
-				} else {
-					item.elem = &pqueue.Elem[K]{Value: key, Priority: item.expiration.UnixNano()}
-					c.expirations.Push(item.elem)
+			if renewal && c.expiration > 0 {
+				if now == 0 {
+					now = c.nowNano()
 				}
+				item.expiration = c.addExpiration(now, c.expiration)
+				c.updateExpiration(key, &item.elem, item.expiration)
 			}
-			if withLock {
-				c.mu.Unlock()
-			}
-			if !onLoad {
-				c.stats.IncrHitCount()
-			}
-			return v, nil
+			return v, true
 		}
 		c.removeItem(item)
 	}
-	if withLock {
-		c.mu.Unlock()
-	}
-	if !onLoad {
-		c.stats.IncrMissCount()
-	}
-	return nil, ErrKeyNotFound
+	var zero V
+	return zero, false
 }
 
-func (c *LFUCache[K, V]) getWithLoader(ctx context.Context, key K) (*V, error) {
-	if c.loaderExpireFunc == nil && c.arenaLoaderFunc == nil {
-		return nil, ErrKeyNotFound
+func (c *LFUCache[K, V]) getWithLoader(ctx context.Context, key K, renewal bool) (V, error) {
+	if c.loaderExpireFunc == nil {
+		var zero V
+		return zero, ErrKeyNotFound
 	}
-	return c.load(ctx, key, func(val *V, expiration time.Duration) (*V, error) {
-		value := c.obtain(val)
-		e := c.setWithExpire(key, value, expiration)
-		return value, e
+	return c.loadWith(ctx, key, renewal, c.loaderExpireFunc)
+}
+
+func (c *LFUCache[K, V]) loadWith(ctx context.Context, key K, renewal bool, loader LoaderExpireFunc[K, V]) (V, error) {
+	return c.load(ctx, key, renewal, loader, func(val V, expiration time.Duration) (V, error) {
+		c.lock()
+		defer c.unlock()
+		e := c.setWithExpire(key, val, expiration)
+		return val, e
 	})
 }
 
 func (c *LFUCache[K, V]) increment(item *lfuItem[K, V]) {
 	currentFreqElement := item.freqElement
 	currentFreqEntry := currentFreqElement.Value.(*freqEntry[K, V])
+	currentFreqEntry.remove(item)
+	if currentFreqEntry.freq == math.MaxUint {
+		currentFreqEntry.pushFront(item)
+		return
+	}
 	nextFreq := currentFreqEntry.freq + 1
-	delete(currentFreqEntry.items, item)
 
 	// a boolean whether reuse the empty current entry
 	removable := isRemovableFreqEntry(currentFreqEntry)
@@ -254,10 +467,7 @@ func (c *LFUCache[K, V]) increment(item *lfuItem[K, V]) {
 			currentFreqEntry.freq = nextFreq
 			nextFreqElement = currentFreqElement
 		} else {
-			nextFreqElement = c.freqList.InsertAfter(&freqEntry[K, V]{
-				freq:  nextFreq,
-				items: make(map[*lfuItem[K, V]]struct{}),
-			}, currentFreqElement)
+			nextFreqElement = c.freqList.InsertAfter(&freqEntry[K, V]{freq: nextFreq}, currentFreqElement)
 		}
 	case nextFreqElement.Value.(*freqEntry[K, V]).freq == nextFreq:
 		if removable {
@@ -266,48 +476,52 @@ func (c *LFUCache[K, V]) increment(item *lfuItem[K, V]) {
 	default:
 		panic("unreachable")
 	}
-	nextFreqElement.Value.(*freqEntry[K, V]).items[item] = struct{}{}
+	nextFreqElement.Value.(*freqEntry[K, V]).pushFront(item)
 	item.freqElement = nextFreqElement
 }
 
-// evict removes the least frequence item from the cache.
-func (c *LFUCache[K, V]) evict(count int) {
-	entry := c.freqList.Front()
-	for i := 0; i < count; {
-		if entry == nil {
-			return
-		} else {
-			for item := range entry.Value.(*freqEntry[K, V]).items {
-				if i >= count {
-					return
-				}
-				c.removeItem(item)
-				i++
-			}
-			entry = entry.Next()
+func (c *LFUCache[K, V]) evictOne() *lfuItem[K, V] {
+	for entry := c.freqList.Front(); entry != nil; entry = entry.Next() {
+		fe := entry.Value.(*freqEntry[K, V])
+		if fe.tail != nil {
+			item := fe.tail
+			c.removeItem(item)
+			return item
 		}
+	}
+	return nil
+}
+
+// evict removes the least frequent items from the cache.
+func (c *LFUCache[K, V]) evict(count int) {
+	for entry := c.freqList.Front(); entry != nil && count > 0; {
+		nextEntry := entry.Next()
+		fe := entry.Value.(*freqEntry[K, V])
+		for item := fe.tail; item != nil && count > 0; {
+			prevItem := item.prev
+			c.removeItem(item)
+			count--
+			item = prevItem
+		}
+		entry = nextEntry
 	}
 }
 
 // Has checks if key exists in cache
 func (c *LFUCache[K, V]) Has(key K) bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.has(key, time.Time{})
-}
-
-func (c *LFUCache[K, V]) has(key K, now time.Time) bool {
+	c.lock()
+	defer c.unlock()
 	item, ok := c.items[key]
 	if !ok {
 		return false
 	}
-	return !item.IsExpired(now, c.clock)
+	return item.expiration == 0 || item.expiration >= c.nowNano()
 }
 
 // Remove removes the provided key from the cache.
 func (c *LFUCache[K, V]) Remove(key K) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.lock()
+	defer c.unlock()
 
 	return c.remove(key)
 }
@@ -320,82 +534,80 @@ func (c *LFUCache[K, V]) remove(key K) bool {
 	return false
 }
 
-// removeElement is used to remove a given list element from the cache
+// removeItem is used to remove a given item from the cache
 func (c *LFUCache[K, V]) removeItem(item *lfuItem[K, V]) {
 	entry := item.freqElement.Value.(*freqEntry[K, V])
 	delete(c.items, item.key)
-	delete(entry.items, item)
+	entry.remove(item)
 	if isRemovableFreqEntry(entry) {
 		c.freqList.Remove(item.freqElement)
 	}
 
-	if item.elem != nil {
-		c.expirations.Remove(item.elem)
+	if item.elem.InQueue() {
+		c.expirations.Remove(&item.elem)
 	}
 
 	if c.evictedFunc != nil {
 		c.evictedFunc(item.key, item.value)
 	}
 
-	if nil != c.allocator {
-		c.allocator.Free(item.value)
-	}
-	item.value = nil
-	item.elem = nil
+	var zero V
+	var zeroKey K
+	item.key = zeroKey
+	item.value = zero
+	item.freqElement = nil
+	item.elem.Value = zeroKey
+	item.elem.Priority = 0
 }
 
 // Keys returns a slice of the keys in the cache.
 func (c *LFUCache[K, V]) Keys() []K {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.lock()
+	defer c.unlock()
+	now := c.nowNano()
 	keys := make([]K, 0, len(c.items))
-	for k := range c.items {
-		keys = append(keys, k)
+	for k, item := range c.items {
+		if item.expiration == 0 || item.expiration >= now {
+			keys = append(keys, k)
+		}
 	}
 	return keys
 }
 
 // Len returns the number of items in the cache.
 func (c *LFUCache[K, V]) Len() int {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.lock()
+	defer c.unlock()
 	return len(c.items)
 }
 
 // Clear removes all key-value pairs from the cache
 func (c *LFUCache[K, V]) Clear() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.lock()
+	defer c.unlock()
 
+	var zero V
+	var zeroKey K
 	for key, item := range c.items {
-		if item.elem != nil {
-			c.expirations.Remove(item.elem)
-		}
 		if c.purgeVisitorFunc != nil {
 			c.purgeVisitorFunc(key, item.value)
 		}
 
-		if nil != c.allocator {
-			c.allocator.Free(item.value)
-		}
-		item.value = nil
-		item.elem = nil
+		item.key = zeroKey
+		item.value = zero
+		item.freqElement = nil
+		item.elem.Value = zeroKey
+		item.prev = nil
+		item.next = nil
+	}
+	c.expirations.Reset()
+	if c.cleaner != nil {
+		c.cleaner.cancel()
 	}
 
 	c.init()
 }
 
-// IsExpired returns boolean value whether this item is expired or not.
-func (it *lfuItem[K, V]) IsExpired(now time.Time, clock Clock) bool {
-	if it.expiration.IsZero() {
-		return false
-	}
-	if now.IsZero() {
-		now = clock.Now()
-	}
-	return it.expiration.Before(now)
-}
-
 func isRemovableFreqEntry[K comparable, V any](entry *freqEntry[K, V]) bool {
-	return entry.freq != 0 && len(entry.items) == 0
+	return entry.freq != 0 && entry.count == 0
 }

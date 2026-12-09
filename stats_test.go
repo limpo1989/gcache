@@ -20,10 +20,10 @@ func TestStats(t *testing.T) {
 	for _, cs := range cases {
 		st := &stats{}
 		for i := 0; i < cs.hit; i++ {
-			st.IncrHitCount()
+			st.incrHitCount()
 		}
 		for i := 0; i < cs.miss; i++ {
-			st.IncrMissCount()
+			st.incrMissCount()
 		}
 		if rate := st.HitRate(); rate != cs.rate {
 			t.Errorf("%v != %v", rate, cs.rate)
@@ -31,9 +31,8 @@ func TestStats(t *testing.T) {
 	}
 }
 
-func getter(ctx context.Context, key int) (*int, error) {
-	var value = key
-	return &value, nil
+func getter(ctx context.Context, key int) (int, error) {
+	return key, nil
 }
 
 func TestCacheStats(t *testing.T) {
@@ -45,7 +44,7 @@ func TestCacheStats(t *testing.T) {
 		{
 			builder: func() Cache[int, int] {
 				cc := New[int, int](32).Simple().Build()
-				cc.Set(0, &value)
+				cc.Set(0, value)
 				cc.Get(context.Background(), 0)
 				cc.Get(context.Background(), 1)
 				return cc
@@ -55,7 +54,7 @@ func TestCacheStats(t *testing.T) {
 		{
 			builder: func() Cache[int, int] {
 				cc := New[int, int](32).LRU().Build()
-				cc.Set(0, &value)
+				cc.Set(0, value)
 				cc.Get(context.Background(), 0)
 				cc.Get(context.Background(), 1)
 				return cc
@@ -65,7 +64,7 @@ func TestCacheStats(t *testing.T) {
 		{
 			builder: func() Cache[int, int] {
 				cc := New[int, int](32).LFU().Build()
-				cc.Set(0, &value)
+				cc.Set(0, value)
 				cc.Get(context.Background(), 0)
 				cc.Get(context.Background(), 1)
 				return cc
@@ -75,7 +74,7 @@ func TestCacheStats(t *testing.T) {
 		{
 			builder: func() Cache[int, int] {
 				cc := New[int, int](32).ARC().Build()
-				cc.Set(0, &value)
+				cc.Set(0, value)
 				cc.Get(context.Background(), 0)
 				cc.Get(context.Background(), 1)
 				return cc
@@ -88,7 +87,7 @@ func TestCacheStats(t *testing.T) {
 					Simple().
 					LoaderFunc(getter).
 					Build()
-				cc.Set(0, &value)
+				cc.Set(0, value)
 				cc.Get(context.Background(), 0)
 				cc.Get(context.Background(), 1)
 				return cc
@@ -101,7 +100,7 @@ func TestCacheStats(t *testing.T) {
 					LRU().
 					LoaderFunc(getter).
 					Build()
-				cc.Set(0, &value)
+				cc.Set(0, value)
 				cc.Get(context.Background(), 0)
 				cc.Get(context.Background(), 1)
 				return cc
@@ -114,7 +113,7 @@ func TestCacheStats(t *testing.T) {
 					LFU().
 					LoaderFunc(getter).
 					Build()
-				cc.Set(0, &value)
+				cc.Set(0, value)
 				cc.Get(context.Background(), 0)
 				cc.Get(context.Background(), 1)
 				return cc
@@ -127,7 +126,7 @@ func TestCacheStats(t *testing.T) {
 					ARC().
 					LoaderFunc(getter).
 					Build()
-				cc.Set(0, &value)
+				cc.Set(0, value)
 				cc.Get(context.Background(), 0)
 				cc.Get(context.Background(), 1)
 				return cc
