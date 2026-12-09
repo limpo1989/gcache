@@ -113,16 +113,17 @@ func checkItemsByRange(t *testing.T, keys []any, m map[any]any, size, start, end
 
 func testExpiredItems(t *testing.T, evT string) {
 	size := 8
+	clk := NewFakeClock()
 	cache :=
 		New[int, int](size).
-			ExactClock().
-			Expiration(time.Millisecond).
+			Clock(clk).
+			Expiration(10 * time.Millisecond).
 			EvictType(evT).
 			Build()
 
 	setItemsByRange(t, cache, 0, size)
 
-	time.Sleep(time.Millisecond)
+	clk.Advance(11 * time.Millisecond)
 	cache.Compact()
 
 	if l := cache.Len(); l != 0 {
@@ -134,21 +135,28 @@ func testExpiredItems(t *testing.T, evT string) {
 
 func testTouchItems(t *testing.T, evT string) {
 	size := 8
+	clk := NewFakeClock()
 	cache :=
 		New[int, int](size).
-			ExactClock().
-			Expiration(time.Millisecond * 2).
+			Clock(clk).
+			Expiration(10 * time.Millisecond).
 			EvictType(evT).
 			Build()
 
 	setItemsByRange(t, cache, 0, size)
-	time.Sleep(time.Millisecond)
+	clk.Advance(6 * time.Millisecond)
 	touchItemsByRange(t, cache, 0, size)
-	time.Sleep(time.Millisecond)
+	clk.Advance(6 * time.Millisecond)
 	cache.Compact()
 
 	if l := cache.Len(); l != size {
 		t.Fatalf("GetALL should returns %d items, but got length %v", size, l)
+	}
+
+	clk.Advance(5 * time.Millisecond)
+	cache.Compact()
+	if l := cache.Len(); l != 0 {
+		t.Fatalf("all touched items should expire after renewed TTL, got length %v", l)
 	}
 
 	cache.Set(1, 1)
@@ -175,10 +183,10 @@ func buildTestLoadingCache[K comparable, V any](t *testing.T, tp string, size in
 		Build()
 }
 
-func buildTestLoadingCacheWithExpiration[K comparable, V any](t *testing.T, tp string, size int, ep time.Duration) Cache[K, V] {
+func buildTestLoadingCacheWithExpiration[K comparable, V any](t *testing.T, tp string, size int, ep time.Duration, clk Clock) Cache[K, V] {
 	return New[K, V](size).
 		EvictType(tp).
-		ExactClock().
+		Clock(clk).
 		Expiration(ep).
 		LoaderFunc(loader[K, V]).
 		EvictedFunc(getSimpleEvictedFunc[K, V](t)).

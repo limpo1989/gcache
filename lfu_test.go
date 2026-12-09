@@ -53,7 +53,8 @@ func TestLFUGetIFPresent(t *testing.T) {
 }
 
 func TestLFUHas(t *testing.T) {
-	gc := buildTestLoadingCacheWithExpiration[string, string](t, TypeLfu, 2, 10*time.Millisecond)
+	clk := NewFakeClock()
+	gc := buildTestLoadingCacheWithExpiration[string, string](t, TypeLfu, 2, 10*time.Millisecond, clk)
 
 	for i := 0; i < 10; i++ {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
@@ -70,7 +71,7 @@ func TestLFUHas(t *testing.T) {
 				t.Fatal("should have test2")
 			}
 
-			time.Sleep(20 * time.Millisecond)
+			clk.Advance(11 * time.Millisecond)
 
 			if gc.Has("test0") {
 				t.Fatal("should not have test0")

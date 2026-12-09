@@ -23,10 +23,11 @@ func TestLoadingS3FIFOGet(t *testing.T) {
 }
 
 func TestS3FIFOLength(t *testing.T) {
+	clk := NewFakeClock()
 	gc := New[string, string](2).
 		S3FIFO().
-		ExactClock().
-		Expiration(time.Millisecond).
+		Clock(clk).
+		Expiration(10 * time.Millisecond).
 		LoaderFunc(loader[string, string]).
 		EvictedFunc(getSimpleEvictedFunc[string, string](t)).
 		Build()
@@ -36,7 +37,7 @@ func TestS3FIFOLength(t *testing.T) {
 	if l := gc.Len(); l != 2 {
 		t.Errorf("Expected length is 2, not %v", l)
 	}
-	time.Sleep(time.Millisecond)
+	clk.Advance(11 * time.Millisecond)
 	_, _ = gc.Get(context.Background(), "test4")
 	gc.Compact()
 	if l := gc.Len(); l != 1 {
@@ -87,7 +88,8 @@ func TestS3FIFOGetIFPresent(t *testing.T) {
 }
 
 func TestS3FIFOHas(t *testing.T) {
-	gc := buildTestLoadingCacheWithExpiration[string, string](t, TypeS3Fifo, 2, 10*time.Millisecond)
+	clk := NewFakeClock()
+	gc := buildTestLoadingCacheWithExpiration[string, string](t, TypeS3Fifo, 2, 10*time.Millisecond, clk)
 
 	for i := 0; i < 10; i++ {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
@@ -104,7 +106,7 @@ func TestS3FIFOHas(t *testing.T) {
 				t.Fatal("should have test2")
 			}
 
-			time.Sleep(20 * time.Millisecond)
+			clk.Advance(11 * time.Millisecond)
 
 			if gc.Has("test0") {
 				t.Fatal("should not have test0")

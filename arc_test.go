@@ -21,10 +21,11 @@ func TestLoadingARCGet(t *testing.T) {
 }
 
 func TestARCLength(t *testing.T) {
+	clk := NewFakeClock()
 	gc := New[string, string](2).
 		ARC().
-		ExactClock().
-		Expiration(time.Millisecond).
+		Clock(clk).
+		Expiration(10 * time.Millisecond).
 		LoaderFunc(loader[string, string]).
 		EvictedFunc(getSimpleEvictedFunc[string, string](t)).
 		Build()
@@ -36,7 +37,7 @@ func TestARCLength(t *testing.T) {
 	if length != expectedLength {
 		t.Errorf("Expected length is %v, not %v", expectedLength, length)
 	}
-	time.Sleep(time.Millisecond)
+	clk.Advance(11 * time.Millisecond)
 	gc.Get(context.Background(), "test4")
 	gc.Compact()
 	length = gc.Len()
@@ -89,7 +90,8 @@ func TestARCGetIFPresent(t *testing.T) {
 }
 
 func TestARCHas(t *testing.T) {
-	gc := buildTestLoadingCacheWithExpiration[string, string](t, TypeArc, 2, 10*time.Millisecond)
+	clk := NewFakeClock()
+	gc := buildTestLoadingCacheWithExpiration[string, string](t, TypeArc, 2, 10*time.Millisecond, clk)
 
 	for i := 0; i < 10; i++ {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
@@ -106,7 +108,7 @@ func TestARCHas(t *testing.T) {
 				t.Fatal("should have test2")
 			}
 
-			time.Sleep(20 * time.Millisecond)
+			clk.Advance(11 * time.Millisecond)
 
 			if gc.Has("test0") {
 				t.Fatal("should not have test0")

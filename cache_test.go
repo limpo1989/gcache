@@ -102,7 +102,9 @@ func TestLoaderExpireFuncWithExpire(t *testing.T) {
 		var testCounter int64
 		counter := 1000
 		expire := 200 * time.Millisecond
+		clk := NewFakeClock()
 		cache := builder.
+			Clock(clk).
 			LoaderExpireFunc(func(ctx context.Context, key int) (int64, time.Duration, error) {
 				return atomic.AddInt64(&testCounter, 1), expire, nil
 			}).
@@ -120,7 +122,7 @@ func TestLoaderExpireFuncWithExpire(t *testing.T) {
 			}()
 		}
 		wg.Wait()
-		time.Sleep(expire + 25*time.Millisecond) // Waiting for key expiration
+		clk.Advance(expire + time.Millisecond) // Advance past key expiration
 		for i := 0; i < counter; i++ {
 			wg.Add(1)
 			go func() {
@@ -549,9 +551,11 @@ func TestCoarseClockAndDisableStats(t *testing.T) {
 	defer cc.Stop()
 
 	t1 := cc.NowNano()
-	time.Sleep(10 * time.Millisecond)
-	t2 := cc.NowNano()
-	if t2 <= t1 {
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for cc.NowNano() <= t1 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if t2 := cc.NowNano(); t2 <= t1 {
 		t.Fatalf("expected CoarseClock to advance: t1=%d, t2=%d", t1, t2)
 	}
 	if cc.Now().IsZero() {
@@ -564,7 +568,7 @@ func TestCoarseClockAndDisableStats(t *testing.T) {
 			c := New[string, int](16).
 				EvictType(tp).
 				Clock(cc).
-				Expiration(10 * time.Millisecond).
+				Expiration(40 * time.Millisecond).
 				DisableStats().
 				Build()
 
@@ -579,7 +583,10 @@ func TestCoarseClockAndDisableStats(t *testing.T) {
 				t.Fatalf("expected stats to remain 0 when DisableStats is set, got hits=%d misses=%d", c.HitCount(), c.MissCount())
 			}
 
-			time.Sleep(25 * time.Millisecond)
+			expireDeadline := time.Now().Add(500 * time.Millisecond)
+			for c.Has("k") && time.Now().Before(expireDeadline) {
+				time.Sleep(5 * time.Millisecond)
+			}
 			if c.Has("k") {
 				t.Fatal("expected key to expire under CoarseClock")
 			}
@@ -593,7 +600,7 @@ func TestCoarseClockAndDisableStats(t *testing.T) {
 
 func TestDefaultCoarseClockAndExactClockOption(t *testing.T) {
 	// Default cache uses coarse clock (10ms) and still expires items properly.
-	c := New[string, int](16).LRU().Expiration(15 * time.Millisecond).Build()
+	c := New[string, int](16).LRU().Expiration(50 * time.Millisecond).Build()
 	lru := c.(*LRUCache[string, int])
 	if _, ok := lru.clock.(defaultCoarseClock); !ok {
 		t.Fatalf("expected default clock to be defaultCoarseClock, got %T", lru.clock)
@@ -602,7 +609,10 @@ func TestDefaultCoarseClockAndExactClockOption(t *testing.T) {
 	if !c.Has("k") {
 		t.Fatal("expected key to exist before expiration")
 	}
-	time.Sleep(35 * time.Millisecond)
+	expireDeadline := time.Now().Add(500 * time.Millisecond)
+	for c.Has("k") && time.Now().Before(expireDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if c.Has("k") {
 		t.Fatal("expected key to expire under default coarse clock")
 	}
