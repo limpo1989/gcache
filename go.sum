@@ -1,2 +1,2 @@
-github.com/samber/go-singleflightx v0.3.2 h1:jXbUU0fvis8Fdv4HGONboX5WdEZcYLoBEcKiE+ITCyQ=
-github.com/samber/go-singleflightx v0.3.2/go.mod h1:X2BR+oheHIYc73PvxRMlcASg6KYYTQyUYpdVU7t/ux4=
+github.com/samber/go-singleflightx v1.0.0 h1:e+ZQCSpfFG4fFPYZnEtiNkIjqcSTQvA1vm9i0jY+Hrk=
+github.com/samber/go-singleflightx v1.0.0/go.mod h1:Df2qktxW8CM/VtURsVD0uGEyIbuOFk/1oGxoU86gPw4=
